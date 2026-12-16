@@ -754,14 +754,90 @@ object ProToolsManager {
         """.trimIndent()
     }
 
+    private val PICK_VISIBLE_HELPER_JS = """
+        function __tbPick(sel) {
+            var nodes = Array.prototype.slice.call(document.querySelectorAll(sel));
+            if (!nodes.length) return null;
+            for (var i = 0; i < nodes.length; i++) {
+                var n = nodes[i];
+                if (n.getAttribute && n.getAttribute('aria-hidden') === 'true') continue;
+                if (n.closest && n.closest('[aria-hidden="true"]')) continue;
+                if (n.disabled) continue;
+                if (n.tabIndex === -1 && nodes.length > 1) continue;
+                var cs = window.getComputedStyle(n);
+                if (cs && (cs.display === 'none' || cs.visibility === 'hidden' || cs.opacity === '0')) continue;
+                var r = n.getBoundingClientRect ? n.getBoundingClientRect() : {width: 1, height: 1};
+                if (r.width > 0 && r.height > 0) return n;
+            }
+            return nodes[0];
+        }
+    """.trimIndent()
+
+    fun buildSmartClickJs(selector: String): String {
+        val escSel = escapeJsString(selector)
+        return """
+            (function(){
+                $PICK_VISIBLE_HELPER_JS
+                var el = __tbPick('$escSel');
+                if (!el) return 'false';
+                try { el.scrollIntoView({behavior:'smooth', block:'center', inline:'center'}); } catch(e){}
+                try { el.focus(); } catch(e){}
+                el.click();
+                return 'true';
+            })();
+        """.trimIndent()
+    }
+
+    fun buildSmartFillInputJs(selector: String, text: String): String {
+        val escSel = escapeJsString(selector)
+        val escText = escapeJsString(text)
+        return """
+            (function(){
+                $PICK_VISIBLE_HELPER_JS
+                var el = __tbPick('$escSel');
+                if (!el) return 'false';
+                try { el.scrollIntoView({block:'center', inline:'center'}); } catch(e){}
+                try { el.focus(); } catch(e){}
+                var val = '$escText';
+                if (el.isContentEditable) {
+                    el.textContent = val;
+                } else {
+                    var lastVal = el.value;
+                    var proto = el.tagName === 'TEXTAREA'
+                        ? window.HTMLTextAreaElement.prototype
+                        : (el.tagName === 'INPUT' ? window.HTMLInputElement.prototype : null);
+                    var desc = proto ? Object.getOwnPropertyDescriptor(proto, 'value') : null;
+                    if (desc && desc.set) {
+                        desc.set.call(el, val);
+                    } else {
+                        el.value = val;
+                    }
+                    if (el._valueTracker) {
+                        try { el._valueTracker.setValue(lastVal === val ? '' : lastVal); } catch(e){}
+                    }
+                }
+                try {
+                    el.dispatchEvent(new InputEvent('input', {bubbles:true, cancelable:true, inputType:'insertText', data:val}));
+                } catch(e) {
+                    el.dispatchEvent(new Event('input', {bubbles:true}));
+                }
+                el.dispatchEvent(new Event('change', {bubbles:true}));
+                return 'true';
+            })();
+        """.trimIndent()
+    }
+
     fun buildSelectJs(selector: String, value: String): String {
         val escSel = escapeJsString(selector)
         val escVal = escapeJsString(value)
         return """
             (function(){
-                var el = document.querySelector('$escSel');
+                $PICK_VISIBLE_HELPER_JS
+                var el = __tbPick('$escSel');
                 if (!el) return JSON.stringify({ok:false, error:'Element not found'});
-                el.value = '$escVal';
+                var proto = el.tagName === 'SELECT' ? window.HTMLSelectElement.prototype : null;
+                var desc = proto ? Object.getOwnPropertyDescriptor(proto, 'value') : null;
+                if (desc && desc.set) desc.set.call(el, '$escVal'); else el.value = '$escVal';
                 el.dispatchEvent(new Event('input', {bubbles:true}));
                 el.dispatchEvent(new Event('change', {bubbles:true}));
                 return JSON.stringify({ok:true, value:el.value});
@@ -773,7 +849,8 @@ object ProToolsManager {
         val escSel = escapeJsString(selector)
         return """
             (function(){
-                var el = document.querySelector('$escSel');
+                $PICK_VISIBLE_HELPER_JS
+                var el = __tbPick('$escSel');
                 if (!el) return JSON.stringify({ok:false, error:'Element not found'});
                 ['pointerover','mouseover','mouseenter'].forEach(function(ev){
                     el.dispatchEvent(new MouseEvent(ev, {bubbles:true, cancelable:true}));
@@ -785,17 +862,29 @@ object ProToolsManager {
 
     fun buildPressKeyJs(key: String, selector: String? = null): String {
         val escKey = escapeJsString(key)
-        val targetExpr = if (!selector.isNullOrBlank()) {
-            "document.querySelector('${escapeJsString(selector)}') || document.activeElement || document.body"
+        val targetBlock = if (!selector.isNullOrBlank()) {
+            """
+                $PICK_VISIBLE_HELPER_JS
+                var el = __tbPick('${escapeJsString(selector)}') || document.activeElement || document.body;
+            """.trimIndent()
         } else {
-            "document.activeElement || document.body"
+            "var el = document.activeElement || document.body;"
         }
         return """
             (function(){
-                var el = $targetExpr;
+                $targetBlock
                 if (!el) return JSON.stringify({ok:false, error:'No active element'});
+                try { el.focus(); } catch(e){}
+                var kc = '$escKey' === 'Enter' ? 13 : ('$escKey' === 'Escape' ? 27 : ('$escKey' === 'Tab' ? 9 : 0));
                 ['keydown','keypress','keyup'].forEach(function(t){
-                    el.dispatchEvent(new KeyboardEvent(t, {key:'$escKey', bubbles:true, cancelable:true}));
+                    el.dispatchEvent(new KeyboardEvent(t, {
+                        key:'$escKey',
+                        code:'$escKey',
+                        keyCode: kc,
+                        which: kc,
+                        bubbles:true,
+                        cancelable:true
+                    }));
                 });
                 if ('$escKey' === 'Enter' && el.form && typeof el.form.requestSubmit === 'function') {
                     try { el.form.requestSubmit(); } catch(e) {}

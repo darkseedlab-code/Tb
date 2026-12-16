@@ -446,7 +446,7 @@ class UltraV5CommandsVerificationTest {
 
             // Execute REAL pure-JVM UltraNetDevToolsManager engines for /dev/* and offline /net/* routes!
             val rawReply = when (path) {
-                "/status" -> """{"status":"ok","url":"https://example.com","mode":"ui","cliVersion":"6.8.0"}"""
+                "/status" -> """{"status":"ok","url":"https://example.com","mode":"ui","cliVersion":"6.9.0"}"""
                 "/dev/hash" -> UltraNetDevToolsManager.hashAll(body.ifBlank { qp["data"].orEmpty() }, qp["algo"] ?: "all")
                 "/dev/hmac" -> UltraNetDevToolsManager.hmacHex(qp["secret"] ?: "key", body.ifBlank { qp["data"].orEmpty() }, qp["algo"] ?: "sha256")
                 "/dev/b32" -> UltraNetDevToolsManager.base32Encode(body)
@@ -588,7 +588,7 @@ class UltraV5CommandsVerificationTest {
             // 2. Test `tbrowser status --log`
             val (c2, out2) = runCli("status", "--log")
             assertEquals(0, c2)
-            assertTrue(out2.contains("\"cliVersion\": \"6.8.0\"") || out2.contains("\"cliVersion\":\"6.8.0\""))
+            assertTrue(out2.contains("\"cliVersion\": \"6.9.0\"") || out2.contains("\"cliVersion\":\"6.9.0\""))
             assertTrue(captured.last().query.contains("full=true"))
 
             // 2b. Verify `--json` propagates cleanly into `format=json` on commands that pass --data-urlencode format=...

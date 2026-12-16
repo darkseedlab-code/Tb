@@ -6,7 +6,7 @@ package com.example.server
  */
 object TermuxCliScriptGenerator {
 
-    const val CLI_VERSION = "6.8.0"
+    const val CLI_VERSION = "6.9.0"
 
     fun generateTermuxBashCliScript(port: Int): String {
         val d = "$"
@@ -24,7 +24,9 @@ PORT=${d}{TBROWSER_PORT:-$port}
 HOST="${d}{TBROWSER_HOST:-127.0.0.1}"
 BASE="http://${d}HOST:${d}PORT"
 
-if [ -n "${d}PREFIX" ] && [[ "${d}PREFIX" == *"com.termux"* ]]; then
+if [ -f /etc/os-release ] && grep -qiE "kali|debian|ubuntu|nethunter" /etc/os-release 2>/dev/null && [ ! -d "/data/data/com.termux/files/usr/bin" ]; then
+    TB_ENV="kali-chroot"
+elif [ -n "${d}PREFIX" ] && [[ "${d}PREFIX" == *"com.termux"* ]] && [ -d "/data/data/com.termux/files/usr" ]; then
     TB_ENV="termux"
 elif [ -f /etc/os-release ] && grep -qiE "kali|debian|ubuntu|nethunter" /etc/os-release 2>/dev/null; then
     TB_ENV="kali-chroot"
@@ -681,11 +683,11 @@ TBCONF
             new_ver=${d}(sed -n 's/^CLI_VERSION="\([^"]*\)".*/\1/p' "${d}target_bin" | head -n 1)
             echo "[✓] Updated tbrowser CLI -> v${d}{new_ver:-latest} (${d}target_bin)"
 
-            # ----- PHASE 3: Auto-Sync Updated CLI into Kali NetHunter Chroot -----
+            # ----- PHASE 3: Auto-Sync Updated CLI into ALL Kali NetHunter Chroots -----
             if [ "${d}TB_ENV" = "termux" ] && command -v su >/dev/null 2>&1; then
-                kali_sync=${d}(su -c "CH=''; for p in /data/local/nhsystem/kali-arm64 /data/local/nhsystem/kali-armhf /data/local/nhsystem/kali-amd64 /data/local/nhsystem/kalifs /data/local/nhsystem/*; do if [ -d \"\${d}p/usr/bin\" ] || [ -d \"\${d}p/bin\" ]; then CH=\"\${d}p\"; break; fi; done; if [ -n \"\${d}CH\" ]; then mkdir -p \"\${d}CH/usr/local/bin\" && cp '${d}target_bin' \"\${d}CH/usr/local/bin/tbrowser\" && chmod 755 \"\${d}CH/usr/local/bin/tbrowser\" && echo \"\${d}CH/usr/local/bin/tbrowser\"; fi" 2>/dev/null)
+                kali_sync=${d}(su -c "sh -c 'synced=\"\"; for p in /data/local/nhsystem/kali-arm64 /data/local/nhsystem/kali-armhf /data/local/nhsystem/kali-amd64 /data/local/nhsystem/kalifs \${d}(find /data/local/nhsystem /data/local -maxdepth 1 -mindepth 1 2>/dev/null); do if [ -d \"\${d}p/usr/bin\" ] || [ -d \"\${d}p/bin\" ]; then mkdir -p \"\${d}p/usr/local/bin\" && cp \"${d}target_bin\" \"\${d}p/usr/local/bin/tbrowser\" && chmod 755 \"\${d}p/usr/local/bin/tbrowser\" && synced=\"\${d}synced \${d}p/usr/local/bin/tbrowser\"; fi; done; echo \"\${d}synced\"'" 2>/dev/null)
                 if [ -n "${d}kali_sync" ]; then
-                    echo "[3/3] [✓] Auto-synced Kali NetHunter Chroot CLI -> ${d}kali_sync (v${d}{new_ver:-latest})"
+                    echo "[3/3] [✓] Auto-synced Kali NetHunter Chroot CLI ->${d}kali_sync (v${d}{new_ver:-latest})"
                 fi
             fi
 
@@ -940,14 +942,30 @@ TBCONF
         ;;
     eval-file|run-js)
         ensure_server
-        jsfile="${d}1"
-        mode_flag="${d}2"
+        jsfile=""
+        use_async="false"
+        timeout_ms="15000"
+        for a in "${d}@"; do
+            case "${d}a" in
+                --async|-a) use_async="true" ;;
+                [0-9]*)
+                    if [ "${d}a" -gt 100 ] 2>/dev/null; then
+                        timeout_ms="${d}a"
+                    elif [ -z "${d}jsfile" ]; then
+                        jsfile="${d}a"
+                    fi
+                    ;;
+                *)
+                    [ -z "${d}jsfile" ] && jsfile="${d}a"
+                    ;;
+            esac
+        done
         if [ -z "${d}jsfile" ] || [ ! -f "${d}jsfile" ]; then
-            echo "Usage: tbrowser eval-file <local_script.js> [--async]"
+            echo "Usage: tbrowser eval-file <local_script.js> [--async] [timeout_ms]"
             exit 1
         fi
-        if [ "${d}mode_flag" = "--async" ] || [ "${d}mode_flag" = "-a" ]; then
-            curl -s -X POST "${d}BASE/eval/async" -H "Content-Type: text/plain; charset=utf-8" --data-binary "@${d}jsfile"
+        if [ "${d}use_async" = "true" ]; then
+            curl -s -X POST "${d}BASE/eval/async?timeout=${d}timeout_ms" -H "Content-Type: text/plain; charset=utf-8" --data-binary "@${d}jsfile"
         else
             curl -s -X POST "${d}BASE/eval" -H "Content-Type: text/plain; charset=utf-8" --data-binary "@${d}jsfile"
         fi

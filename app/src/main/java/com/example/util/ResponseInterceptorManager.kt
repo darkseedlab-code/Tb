@@ -34,7 +34,7 @@ import java.util.concurrent.atomic.AtomicInteger
 object ResponseInterceptorManager {
 
     private const val TAG = "ResponseInterceptor"
-    private const val MAX_HISTORY = 150
+    private const val MAX_HISTORY = 1000
     private const val MAX_PREVIEW_BYTES = 65_536
     private const val MAX_BODY_CAPTURE_BYTES = 2 * 1024 * 1024 // 2 MB cap
     private const val DEFAULT_INTERCEPT_TIMEOUT_SEC = 90L

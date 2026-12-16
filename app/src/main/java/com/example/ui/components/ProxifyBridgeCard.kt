@@ -127,7 +127,7 @@ fun ProxifyBridgeCard(
                             horizontalArrangement = Arrangement.spacedBy(6.dp)
                         ) {
                             Text(
-                                text = "Proxify Target Capture & Live Bridge (v6.8)",
+                                text = "Proxify Target Capture & Live Bridge (v6.9)",
                                 fontSize = 13.sp,
                                 fontWeight = FontWeight.Bold,
                                 color = Color.White

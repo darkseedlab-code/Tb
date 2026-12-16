@@ -602,7 +602,7 @@ object ProxifyBridgeManager {
         val qLogDir = NetHunterChrootManager.shellSingleQuote(logDir)
         val qLive = NetHunterChrootManager.shellSingleQuote(DEFAULT_LIVE_LOG)
         val filterPipe = if (effectiveFilter.isNotBlank()) {
-            " | grep -iF -- ${NetHunterChrootManager.shellSingleQuote(effectiveFilter)}"
+            " | grep -iaF -- ${NetHunterChrootManager.shellSingleQuote(effectiveFilter)}"
         } else {
             ""
         }
@@ -650,7 +650,7 @@ object ProxifyBridgeManager {
               exit 0
             fi
             echo "=== Searching '$q' in $searchDir (max 80 matches) ==="
-            grep -rnIF -m 3 -- $qPat $qDir 2>/dev/null | head -n 80 || echo "(no matches found)"
+            grep -rnIFa -m 3 -- $qPat $qDir 2>/dev/null | head -n 80 || echo "(no matches found)"
         """.trimIndent()
         val res = execInChroot(cmd, timeoutMs = 12_000L)
         if (res.exitCode == 404) {
@@ -739,6 +739,33 @@ object ProxifyBridgeManager {
             timeoutMs = 8_000L
         )
         res.combinedOutput.ifBlank { "✅ Cleared Proxify logs" }
+    }
+
+    suspend fun exportCaCertificate(): String = withContext(Dispatchers.IO) {
+        val chroot = NetHunterChrootManager.detectChrootPath()
+            ?: return@withContext "❌ Kali NetHunter chroot not detected via app root. Run 'tbrowser proxify ca' from Termux or Kali shell for su/local export."
+        val cmd = """
+            CA_SRC=""
+            for c in /root/.config/proxify/cacert.pem /root/.proxify/cacert.pem; do
+              if [ -f "${'$'}c" ]; then CA_SRC="${'$'}c"; break; fi
+            done
+            if [ -z "${'$'}CA_SRC" ]; then
+              echo "❌ Proxify CA cert not found yet at /root/.config/proxify/cacert.pem"
+              echo "   Start Proxify once first (tbrowser proxify capture example.com) so it generates cacert.pem."
+              exit 1
+            fi
+            mkdir -p /sdcard/Download 2>/dev/null || true
+            cp -f "${'$'}CA_SRC" /sdcard/Download/proxify_ca.crt
+            HASH=""
+            if command -v openssl >/dev/null 2>&1; then
+              HASH=$(openssl x509 -inform PEM -subject_hash_old -in "${'$'}CA_SRC" 2>/dev/null | head -n 1)
+            fi
+            echo "✅ Exported Proxify CA -> /sdcard/Download/proxify_ca.crt"
+            [ -n "${'$'}HASH" ] && echo "   OpenSSL subject_hash_old: ${'$'}HASH.0"
+            echo "   Install in Android Settings -> Security -> Encryption & credentials -> Install a certificate -> CA certificate -> select Downloads/proxify_ca.crt"
+        """.trimIndent()
+        val res = execInChroot(cmd, timeoutMs = 8_000L)
+        res.combinedOutput.ifBlank { "CA export finished (exit=${res.exitCode})" }
     }
 
     private fun jEsc(v: String): String =

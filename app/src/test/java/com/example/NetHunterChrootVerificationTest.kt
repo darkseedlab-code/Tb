@@ -270,7 +270,7 @@ class NetHunterChrootVerificationTest {
             // 1. Run help inside simulated Kali NetHunter Chroot (PREFIX unset!)
             val (helpCode, helpOut) = runCli(true, "help")
             assertEquals(0, helpCode)
-            assertTrue(helpOut.contains("v6.8.0"))
+            assertTrue(helpOut.contains("v6.9.0"))
             assertTrue(helpOut.contains("Kali NetHunter Chroot Ultra Suite"))
             assertTrue(helpOut.contains("nh-enter"))
             assertTrue(helpOut.contains("update-config"))
@@ -334,6 +334,7 @@ class NetHunterChrootVerificationTest {
                 listOf("proxify", "export", "example.com", "/sdcard/TermuxBrowser/proxify_exports"),
                 listOf("proxify", "dump", "req_001.txt", "example.com"),
                 listOf("proxify", "clear", "example.com"),
+                listOf("proxify", "ca"),
                 listOf("proxify", "stop")
             )
             for (cmd in proxifyCmds) {
@@ -342,9 +343,9 @@ class NetHunterChrootVerificationTest {
                 assertTrue("Empty output for ${cmd.joinToString(" ")}", out.isNotBlank())
             }
 
-            // Confirm ALL 39 distinct /nh/... routes (28 core + 11 proxify) were hit and registered
+            // Confirm ALL 40 distinct /nh/... routes (28 core + 12 proxify) were hit and registered
             val distinctNhRoutes = captured.map { it.second }.filter { it.startsWith("/nh/") }.distinct()
-            assertEquals("Expected all 39 /nh/... routes hit, got $distinctNhRoutes", 39, distinctNhRoutes.size)
+            assertEquals("Expected all 40 /nh/... routes hit, got $distinctNhRoutes", 40, distinctNhRoutes.size)
             val unsupported = distinctNhRoutes.filterNot { TermuxHttpServer.isRouteSupported(it) }
             assertTrue("Unsupported NetHunter routes hit: $unsupported", unsupported.isEmpty())
         } finally {
@@ -428,7 +429,7 @@ class NetHunterChrootVerificationTest {
             // 5. `update --cli-only` updates CLI script cleanly from stub `/cli.sh`
             val (cUpd, oUpd) = runOta(emptyMap(), "update", "--cli-only")
             assertEquals("update --cli-only failed:\n$oUpd", 0, cUpd)
-            assertTrue("Expected updated version v6.8.0 in output:\n$oUpd", oUpd.contains("v6.8.0"))
+            assertTrue("Expected updated version v6.9.0 in output:\n$oUpd", oUpd.contains("v6.9.0"))
             assertTrue("Expected /cli.sh to be fetched", captured.any { it.second == "/cli.sh" })
 
             // 6. Test logged-in Termux `gh` CLI native zero-token flow!
@@ -548,7 +549,7 @@ exit 1
                     RootToolsManager.ExecResult(0, "/data/local/nhsystem/kali-armhf", "", 2, asRoot)
                 cmd.contains("PPID=") ->
                     RootToolsManager.ExecResult(0, "PPID=4242\nTPID=4141\nCOUNT=12\nSIZE=180K\n---LIVE---\n2026/12/14 INFO: resp 200 OK", "", 3, asRoot)
-                cmd.contains("grep -rnIF") ->
+                cmd.contains("grep -rnIFa") ->
                     RootToolsManager.ExecResult(0, "/root/proxify_logs/example.com/req_001.txt:3:Authorization: Bearer demo", "", 3, asRoot)
                 cmd.contains("Captured Target Websites") ->
                     RootToolsManager.ExecResult(0, "=== Captured Target Websites in /root/proxify_logs ===\n  🎯 example.com  ->  12 files (180K)", "", 3, asRoot)
@@ -621,6 +622,79 @@ exit 1
             RootToolsManager.commandRunner = origRunner
         }
         Unit
+    }
+
+    @Test
+    fun regressionFixes_v69_zshGlobFree_mountedChrootPriority_reactPicker_trafficHistory_caConfig() = runBlocking {
+        // 1. Generated CLI script must NOT contain unquoted /data/local/nhsystem/* globs (prevents zsh nomatch)
+        val cliScript = TermuxCliScriptGenerator.generateTermuxBashCliScript(8765)
+        assertEquals("6.9.0", TermuxCliScriptGenerator.CLI_VERSION)
+        assertFalse("Unquoted /data/local/nhsystem/* glob must not appear in CLI script", cliScript.contains("/data/local/nhsystem/*"))
+        assertTrue("CLI should prefer kali-chroot check when /data/data/com.termux/files/usr/bin is absent", cliScript.contains("[ ! -d \"/data/data/com.termux/files/usr/bin\" ]"))
+        assertTrue("CLI grep on logs must include -a binary-safe flag", cliScript.contains("grep -a --line-buffered -iF") && cliScript.contains("grep -rnIFa"))
+        assertTrue("eval-file must support custom --async timeout parameter", cliScript.contains("eval/async?timeout="))
+
+        // 2. Active mounted chroot in /proc/mounts takes priority over unmounted chroot list
+        val origRunner = RootToolsManager.commandRunner
+        try {
+            RootToolsManager.commandRunner = RootToolsManager.CommandRunner { cmd, asRoot, _ ->
+                when {
+                    cmd.contains("cat /proc/mounts") ->
+                        RootToolsManager.ExecResult(0, "proc /data/local/nhsystem/kalifs/proc proc rw 0 0\n", "", 1, asRoot)
+                    cmd.contains("if [ -d '/data/local/nhsystem/kalifs'/usr/bin") ->
+                        RootToolsManager.ExecResult(0, "FOUND", "", 1, asRoot)
+                    else ->
+                        RootToolsManager.ExecResult(0, "", "", 1, asRoot)
+                }
+            }
+            val detected = NetHunterChrootManager.detectChrootPath()
+            assertEquals("/data/local/nhsystem/kalifs", detected)
+        } finally {
+            RootToolsManager.commandRunner = origRunner
+        }
+
+        // 3. ProToolsManager smart picker skips aria-hidden="true" and uses React native prototype setter
+        val fillJs = com.example.util.ProToolsManager.buildSmartFillInputJs("textarea", "hello")
+        assertTrue(fillJs.contains("__tbPick"))
+        assertTrue(fillJs.contains("aria-hidden"))
+        assertTrue(fillJs.contains("HTMLTextAreaElement.prototype"))
+        assertTrue(fillJs.contains("InputEvent"))
+        val enterJs = com.example.util.ProToolsManager.buildPressKeyJs("Enter", "textarea")
+        assertTrue(enterJs.contains("__tbPick") && enterJs.contains("keyCode: kc"))
+
+        // 4. Traffic history retains > 150 records (e.g. 250 records without evicting early tx items)
+        com.example.util.ResponseInterceptorManager.clearTrafficHistory()
+        com.example.util.ResponseInterceptorManager.setTrafficCaptureEnabled(true)
+        repeat(250) { idx ->
+            com.example.util.ResponseInterceptorManager.processLiveResponse(
+                url = "https://example.com/api/$idx",
+                method = "POST",
+                requestHeaders = emptyMap(),
+                statusCode = 200,
+                reasonPhrase = "OK",
+                mimeType = "application/json",
+                encoding = "UTF-8",
+                responseHeaders = emptyMap(),
+                responseBody = """{"ok":true}""",
+                isBinary = false,
+                source = "fetch/xhr",
+                startTimeMs = System.currentTimeMillis()
+            )
+        }
+        assertEquals(250, com.example.util.ResponseInterceptorManager.trafficHistory.value.size)
+        val notFoundText = com.example.server.InterceptRouteHandler.handle("GET", "/traffic/show", mapOf("id" to "tx-missing", "format" to "text"), null)
+        assertEquals(404, notFoundText.statusCode)
+        assertEquals("text/plain; charset=utf-8", notFoundText.contentType)
+        assertTrue(notFoundText.body.contains("Traffic record not found: tx-missing"))
+        com.example.util.ResponseInterceptorManager.setTrafficCaptureEnabled(false)
+        com.example.util.ResponseInterceptorManager.clearTrafficHistory()
+
+        // 5. network_security_config.xml exists and trusts user CA certificates
+        val nsc = File("app/src/main/res/xml/network_security_config.xml").takeIf { it.exists() }
+            ?: File("src/main/res/xml/network_security_config.xml")
+        assertTrue("network_security_config.xml must exist", nsc.exists())
+        val nscText = nsc.readText()
+        assertTrue(nscText.contains("<certificates src=\"user\""))
     }
 
     private fun handleNhStub(socket: Socket, captured: CopyOnWriteArrayList<Triple<String, String, String>>, port: Int) {

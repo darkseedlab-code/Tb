@@ -216,19 +216,28 @@ object NetHunterChrootManager {
             if (check.stdout.contains("FOUND")) return@withContext forced
         }
 
-        // Stage 1: Single-line POSIX probe over all known & wildcard NetHunter/Kali/Termux paths
+        // Stage 1: Prefer an already-mounted active Kali/Linux chroot from /proc/mounts!
+        // Prevents kali-armhf vs kalifs mismatch when multiple chroot folders exist.
+        val mountsRaw = RootToolsManager.commandRunner.exec("cat /proc/mounts 2>/dev/null", asRoot = true, timeoutMs = 3000).stdout
+        val fromMounts = extractChrootFromProcMounts(mountsRaw)
+        if (fromMounts != null) {
+            val qm = shellSingleQuote(fromMounts)
+            val verifyMounted = RootToolsManager.commandRunner.exec(
+                "if [ -d $qm/usr/bin ] || [ -d $qm/bin ] || [ -f $qm/etc/os-release ]; then echo FOUND; fi",
+                asRoot = true,
+                timeoutMs = 2000
+            )
+            if (verifyMounted.stdout.contains("FOUND")) return@withContext fromMounts
+        }
+
+        // Stage 2: Single-line POSIX probe over all known NetHunter/Kali/Termux paths (no bare * globs for zsh safety)
         val candidates = KNOWN_CHROOT_PATHS.joinToString(" ") { shellSingleQuote(it) }
-        val probe = "for d in $candidates /data/local/nhsystem/* /data/local/nhsystem/chroot/* /data/local/kali* /data/local/chroot/* /data/data/com.offsec.nethunter/files/chroot/* /data/data/com.termux/files/home/kali*; do if [ -d \"\$d/usr/bin\" ] || [ -d \"\$d/bin\" ] || [ -f \"\$d/etc/os-release\" ]; then echo \"\$d\"; exit 0; fi; done"
+        val probe = "for d in $candidates \$(find /data/local/nhsystem /data/local/nhsystem/chroot /data/data/com.offsec.nethunter/files/chroot -maxdepth 1 -mindepth 1 2>/dev/null); do if [ -d \"\$d/usr/bin\" ] || [ -d \"\$d/bin\" ] || [ -f \"\$d/etc/os-release\" ]; then echo \"\$d\"; exit 0; fi; done"
         val res = RootToolsManager.commandRunner.exec(probe, asRoot = true, timeoutMs = 4000)
         val foundDirect = res.stdout.trim().lines().firstOrNull { it.startsWith("/") }
         if (foundDirect != null && isValidChrootPath(foundDirect)) {
             return@withContext foundDirect
         }
-
-        // Stage 2: Check active /proc/mounts for any already-mounted Kali/Linux chroot
-        val mountsRaw = RootToolsManager.commandRunner.exec("cat /proc/mounts 2>/dev/null", asRoot = true, timeoutMs = 3000).stdout
-        val fromMounts = extractChrootFromProcMounts(mountsRaw)
-        if (fromMounts != null) return@withContext fromMounts
 
         // Stage 3: Inspect bootkali helper script for configured mnt= / CHROOT= path
         val bootkaliTxt = RootToolsManager.commandRunner.exec(

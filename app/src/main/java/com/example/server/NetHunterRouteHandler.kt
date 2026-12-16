@@ -48,7 +48,8 @@ object NetHunterRouteHandler {
         "/nh/proxify/search",
         "/nh/proxify/domains",
         "/nh/proxify/export",
-        "/nh/proxify/clear"
+        "/nh/proxify/clear",
+        "/nh/proxify/ca"
     )
 
     fun canHandle(path: String): Boolean = path in ROUTES
@@ -413,6 +414,12 @@ object NetHunterRouteHandler {
                 val out = ProxifyBridgeManager.clearLogs(logDir)
                 val ok = out.startsWith("✅")
                 RouteReply(if (ok) 200 else 400, "text/plain; charset=utf-8", out, "Proxify clear logs", ok)
+            }
+
+            "/nh/proxify/ca" -> {
+                val out = ProxifyBridgeManager.exportCaCertificate()
+                val ok = out.startsWith("✅")
+                RouteReply(if (ok) 200 else 500, "text/plain; charset=utf-8", out, "Proxify export CA", ok)
             }
 
             else -> RouteReply(404, "application/json; charset=utf-8", """{"status":"error","message":"Unknown NetHunter route"}""", "404 $path", false)

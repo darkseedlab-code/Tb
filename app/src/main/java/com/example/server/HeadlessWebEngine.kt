@@ -19,6 +19,7 @@ import com.example.util.AdBlocker
 import com.example.util.CaptchaBypasser
 import com.example.util.CommandLogger
 import com.example.util.DomInspector
+import com.example.util.ProToolsManager
 import com.example.util.ProxifyBridgeManager
 import com.example.util.ResponseInterceptorManager
 import com.example.util.WebViewConfigHelper
@@ -209,45 +210,13 @@ class HeadlessWebEngine(private val context: Context) : BrowserController {
     }
 
     override suspend fun clickElement(selector: String, tabId: String?): Boolean {
-        val escaped = selector.replace("\\", "\\\\").replace("'", "\\'")
-        val script = """
-            (function() {
-                try {
-                    var el = document.querySelector('$escaped');
-                    if (!el) return false;
-                    el.scrollIntoView({block: 'center', inline: 'center'});
-                    el.focus();
-                    el.click();
-                    var ev = new MouseEvent('click', {view: window, bubbles: true, cancelable: true});
-                    el.dispatchEvent(ev);
-                    return true;
-                } catch(e) {
-                    return false;
-                }
-            })();
-        """.trimIndent()
+        val script = ProToolsManager.buildSmartClickJs(selector)
         val result = executeJs(script)
         return result.contains("true")
     }
 
     override suspend fun fillInput(selector: String, text: String, tabId: String?): Boolean {
-        val escapedSel = selector.replace("\\", "\\\\").replace("'", "\\'")
-        val escapedVal = text.replace("\\", "\\\\").replace("'", "\\'").replace("\n", "\\n").replace("\r", "")
-        val script = """
-            (function() {
-                try {
-                    var el = document.querySelector('$escapedSel');
-                    if (!el) return false;
-                    el.focus();
-                    el.value = '$escapedVal';
-                    el.dispatchEvent(new Event('input', {bubbles: true}));
-                    el.dispatchEvent(new Event('change', {bubbles: true}));
-                    return true;
-                } catch(e) {
-                    return false;
-                }
-            })();
-        """.trimIndent()
+        val script = ProToolsManager.buildSmartFillInputJs(selector, text)
         val result = executeJs(script)
         return result.contains("true")
     }

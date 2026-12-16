@@ -21,6 +21,7 @@ import com.example.util.AdBlocker
 import com.example.util.CaptchaBypasser
 import com.example.util.CommandLogger
 import com.example.util.DomInspector
+import com.example.util.ProToolsManager
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -383,38 +384,13 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
     }
 
     override suspend fun clickElement(selector: String, tabId: String?): Boolean = withContext(Dispatchers.Main) {
-        val escaped = selector.replace("'", "\\'")
-        val script = """
-            (function() {
-                var el = document.querySelector('$escaped');
-                if (el) {
-                    try { el.scrollIntoView({behavior: 'smooth', block: 'center'}); } catch(e){}
-                    el.click();
-                    return 'true';
-                }
-                return 'false';
-            })()
-        """.trimIndent()
+        val script = ProToolsManager.buildSmartClickJs(selector)
         val result = executeJs(script, tabId)
         result.contains("true")
     }
 
     override suspend fun fillInput(selector: String, text: String, tabId: String?): Boolean = withContext(Dispatchers.Main) {
-        val escapedSel = selector.replace("'", "\\'")
-        val escapedText = text.replace("'", "\\'").replace("\n", "\\n")
-        val script = """
-            (function() {
-                var el = document.querySelector('$escapedSel');
-                if (el) {
-                    el.focus();
-                    el.value = '$escapedText';
-                    el.dispatchEvent(new Event('input', { bubbles: true }));
-                    el.dispatchEvent(new Event('change', { bubbles: true }));
-                    return 'true';
-                }
-                return 'false';
-            })()
-        """.trimIndent()
+        val script = ProToolsManager.buildSmartFillInputJs(selector, text)
         val result = executeJs(script, tabId)
         result.contains("true")
     }

@@ -126,12 +126,13 @@ object TermuxCliUltraCommands {
     echo "  nh-path <abs_path|auto>           Override custom Kali chroot root directory path"
     echo "  nh-exec <cmd> | kali <cmd>        Run safe admin command inside Kali NetHunter chroot"
     echo ""
-    echo "[20] Kali NetHunter Proxify + Tinyproxy Target-Website Capture Bridge (NEW v6.8!):"
+    echo "[20] Kali NetHunter Proxify + Tinyproxy Target-Website Capture Bridge (v6.9!):"
     echo "  proxify capture <domain|url> [--no-open] Capture ONLY target website -> /root/proxify_logs/<domain>!"
     echo "  proxify target <domain|all>       Scope proxy routing ONLY to <domain> (or 'all' websites)"
     echo "  proxify start [addr] [hp] [dir] [domain] Start tinyproxy + proxify & route traffic"
     echo "  proxify on [addr] [domain]        Route tbrowser WebView+Headless to running Proxify (all or target)"
     echo "  proxify off | proxify stop        Turn off browser proxy routing / stop Proxify + Tinyproxy"
+    echo "  proxify ca                        Export Proxify MITM CA cert (/sdcard/Download/proxify_ca.crt)"
     echo "  proxify live [domain_filter]      Stream LIVE Proxify traffic in real time (optional domain filter!)"
     echo "  proxify logs [n] [domain_or_flt]  View live log tail & saved per-site request/response files"
     echo "  proxify search <keyword> [domain] Grep inside captured req/resp payloads (tokens, APIs, headers)"
@@ -712,7 +713,7 @@ object TermuxCliUltraCommands {
         ensure_server
         out=${d}(curl -s "${d}BASE/nh/status")
         if printf '%s' "${d}out" | grep -qiE "NOT FOUND|chroot not detected|permission is NOT granted" && command -v su >/dev/null 2>&1; then
-            su -c 'CH=""; for p in /data/local/nhsystem/kali-arm64 /data/local/nhsystem/kali-armhf /data/local/nhsystem/kali-amd64 /data/local/nhsystem/kalifs /data/local/nhsystem/* /data/local/kali* /data/data/com.termux/files/home/kali*; do if [ -d "'"${d}"'p/usr/bin" ] || [ -d "'"${d}"'p/bin" ]; then CH="'"${d}"'p"; break; fi; done; if [ -z "'"${d}"'CH" ]; then echo "❌ Kali chroot not found even via Termux su."; exit 1; fi; echo "============================================================"; echo "  🐉 Kali NetHunter Chroot Status (via Termux su)"; echo "============================================================"; echo "  Chroot Path     : ✅ ${d}CH"; echo "  OS Release      : ${d}(grep -E "^PRETTY_NAME=" "${d}CH/etc/os-release" 2>/dev/null | head -n 1)"; echo "  DNS resolv.conf : ${d}(grep "^nameserver" "${d}CH/etc/resolv.conf" 2>/dev/null | tr "\n" " ")"; if [ -x "${d}CH/usr/local/bin/tbrowser" ]; then echo "  tbrowser in Kali: ✅ Installed (${d}CH/usr/local/bin/tbrowser)"; else echo "  tbrowser in Kali: ❌ Not installed (run: tbrowser nh-boot)"; fi; echo "============================================================"'
+            su -c 'CH=""; for m in '"${d}"'(awk '\''/\/proc /{print '"${d}"'2}'\'' /proc/mounts 2>/dev/null); do b="'"${d}"'{m%/proc}"; if [ -d "'"${d}"'b/usr/bin" ] || [ -d "'"${d}"'b/bin" ]; then CH="'"${d}"'b"; break; fi; done; if [ -z "'"${d}"'CH" ]; then for p in /data/local/nhsystem/kali-arm64 /data/local/nhsystem/kali-armhf /data/local/nhsystem/kali-amd64 /data/local/nhsystem/kalifs '"${d}"'(find /data/local/nhsystem /data/local /data/data/com.termux/files/home -maxdepth 1 -mindepth 1 2>/dev/null); do if [ -d "'"${d}"'p/usr/bin" ] || [ -d "'"${d}"'p/bin" ]; then CH="'"${d}"'p"; break; fi; done; fi; if [ -z "'"${d}"'CH" ]; then echo "❌ Kali chroot not found even via Termux su."; exit 1; fi; echo "============================================================"; echo "  🐉 Kali NetHunter Chroot Status (via Termux su)"; echo "============================================================"; echo "  Chroot Path     : ✅ '"${d}"'CH"; echo "  OS Release      : '"${d}"'(grep -E "^PRETTY_NAME=" "'"${d}"'CH/etc/os-release" 2>/dev/null | head -n 1)"; echo "  DNS resolv.conf : '"${d}"'(grep "^nameserver" "'"${d}"'CH/etc/resolv.conf" 2>/dev/null | tr "\n" " ")"; if [ -x "'"${d}"'CH/usr/local/bin/tbrowser" ]; then echo "  tbrowser in Kali: ✅ Installed ('"${d}"'CH/usr/local/bin/tbrowser)"; else echo "  tbrowser in Kali: ❌ Not installed (run: tbrowser nh-boot)"; fi; echo "============================================================"'
         else
             printf '%s\n' "${d}out"
         fi
@@ -724,7 +725,7 @@ object TermuxCliUltraCommands {
             printf '%s\n' "${d}out"
             echo ""
             echo "[*] Running Termux direct su scan..."
-            su -c 'echo "--- /data/local/nhsystem ---"; ls -la /data/local/nhsystem 2>&1; echo "--- Detected Kali chroots ---"; for p in /data/local/nhsystem/kali-arm64 /data/local/nhsystem/kali-armhf /data/local/nhsystem/kalifs /data/local/nhsystem/* /data/local/kali*; do if [ -d "${d}p/usr/bin" ] || [ -d "${d}p/bin" ]; then echo "  ✅ FOUND: ${d}p"; fi; done'
+            su -c 'echo "--- /data/local/nhsystem ---"; ls -la /data/local/nhsystem 2>&1; echo "--- Detected Kali chroots ---"; for p in '"${d}"'(find /data/local/nhsystem /data/local -maxdepth 1 -mindepth 1 2>/dev/null); do if [ -d "'"${d}"'p/usr/bin" ] || [ -d "'"${d}"'p/bin" ]; then echo "  ✅ FOUND: '"${d}"'p"; fi; done'
         else
             printf '%s\n' "${d}out"
         fi
@@ -738,7 +739,7 @@ object TermuxCliUltraCommands {
             echo "[*] App root not granted yet — bootstrapping Kali Chroot directly via Termux su..."
             tmp_cli="${d}{TMPDIR:-/tmp}/tbrowser_nh_stage_${d}${d}.sh"
             "${d}REAL_CURL" -s "${d}BASE/cli.sh" -o "${d}tmp_cli" 2>/dev/null || cp "${d}0" "${d}tmp_cli" 2>/dev/null
-            su -c "CH=''; for p in /data/local/nhsystem/kali-arm64 /data/local/nhsystem/kali-armhf /data/local/nhsystem/kali-amd64 /data/local/nhsystem/kalifs /data/local/nhsystem/* /data/local/kali*; do if [ -d \"\${d}p/usr/bin\" ] || [ -d \"\${d}p/bin\" ]; then CH=\"\${d}p\"; break; fi; done; if [ -z \"\${d}CH\" ]; then echo '❌ No Kali chroot found.'; exit 1; fi; mkdir -p \"\${d}CH/proc\" \"\${d}CH/sys\" \"\${d}CH/dev\" \"\${d}CH/dev/pts\" \"\${d}CH/sdcard\" \"\${d}CH/usr/local/bin\" \"\${d}CH/etc\"; grep -q \" \${d}CH/proc \" /proc/mounts || mount -t proc proc \"\${d}CH/proc\"; grep -q \" \${d}CH/sys \" /proc/mounts || mount -t sysfs sysfs \"\${d}CH/sys\"; grep -q \" \${d}CH/dev \" /proc/mounts || mount -o bind /dev \"\${d}CH/dev\"; grep -q \" \${d}CH/dev/pts \" /proc/mounts || mount -t devpts devpts \"\${d}CH/dev/pts\"; [ -d /sdcard ] && (grep -q \" \${d}CH/sdcard \" /proc/mounts || mount -o bind /sdcard \"\${d}CH/sdcard\"); printf 'nameserver ${d}ns1\nnameserver ${d}ns2\n' > \"\${d}CH/etc/resolv.conf\"; cp '${d}tmp_cli' \"\${d}CH/usr/local/bin/tbrowser\" && chmod 755 \"\${d}CH/usr/local/bin/tbrowser\"; echo '============================================================'; echo '  🚀 Kali NetHunter Bootstrap Complete (via Termux su)'; echo '============================================================'; echo \"  Chroot Path  : ✅ \${d}CH\"; echo '  Mounts       : ✅ /proc /sys /dev /dev/pts /sdcard'; echo '  DNS Synced   : ✅ ${d}ns1, ${d}ns2'; echo \"  CLI Installed: ✅ \${d}CH/usr/local/bin/tbrowser (v${d}CLI_VERSION)\"; echo '  Enter Kali   : tbrowser nh-enter   (then run: tbrowser status)'; echo '============================================================'"
+            su -c "CH=''; for m in ${d}(awk '/\/proc /{print \${d}2}' /proc/mounts 2>/dev/null); do b=\"${d}{m%/proc}\"; if [ -d \"${d}b/usr/bin\" ] || [ -d \"${d}b/bin\" ]; then CH=\"${d}b\"; break; fi; done; [ -z \"${d}CH\" ] && for p in /data/local/nhsystem/kali-arm64 /data/local/nhsystem/kali-armhf /data/local/nhsystem/kali-amd64 /data/local/nhsystem/kalifs ${d}(find /data/local/nhsystem /data/local -maxdepth 1 -mindepth 1 2>/dev/null); do if [ -d \"${d}p/usr/bin\" ] || [ -d \"${d}p/bin\" ]; then CH=\"${d}p\"; break; fi; done; if [ -z \"${d}CH\" ]; then echo '❌ No Kali chroot found.'; exit 1; fi; mkdir -p \"${d}CH/proc\" \"${d}CH/sys\" \"${d}CH/dev\" \"${d}CH/dev/pts\" \"${d}CH/sdcard\" \"${d}CH/usr/local/bin\" \"${d}CH/etc\"; grep -q \" ${d}CH/proc \" /proc/mounts || mount -t proc proc \"${d}CH/proc\"; grep -q \" ${d}CH/sys \" /proc/mounts || mount -t sysfs sysfs \"${d}CH/sys\"; grep -q \" ${d}CH/dev \" /proc/mounts || mount -o bind /dev \"${d}CH/dev\"; grep -q \" ${d}CH/dev/pts \" /proc/mounts || mount -t devpts devpts \"${d}CH/dev/pts\"; [ -d /sdcard ] && (grep -q \" ${d}CH/sdcard \" /proc/mounts || mount -o bind /sdcard \"${d}CH/sdcard\"); printf 'nameserver ${d}ns1\nnameserver ${d}ns2\n' > \"${d}CH/etc/resolv.conf\"; cp '${d}tmp_cli' \"${d}CH/usr/local/bin/tbrowser\" && chmod 755 \"${d}CH/usr/local/bin/tbrowser\"; echo '============================================================'; echo '  🚀 Kali NetHunter Bootstrap Complete (via Termux su)'; echo '============================================================'; echo \"  Chroot Path  : ✅ ${d}CH\"; echo '  Mounts       : ✅ /proc /sys /dev /dev/pts /sdcard'; echo '  DNS Synced   : ✅ ${d}ns1, ${d}ns2'; echo \"  CLI Installed: ✅ ${d}CH/usr/local/bin/tbrowser (v${d}CLI_VERSION)\"; echo '  Enter Kali   : tbrowser nh-enter   (then run: tbrowser status)'; echo '============================================================'"
             rm -f "${d}tmp_cli" 2>/dev/null
         else
             printf '%s\n' "${d}out"
@@ -750,13 +751,13 @@ object TermuxCliUltraCommands {
             exit 1
         fi
         echo "[*] Entering Kali NetHunter Chroot shell (type 'exit' to return to Termux)..."
-        su -c 'CH=""; for p in /data/local/nhsystem/kali-arm64 /data/local/nhsystem/kali-armhf /data/local/nhsystem/kali-amd64 /data/local/nhsystem/kalifs /data/local/nhsystem/* /data/local/kali*; do if [ -d "${d}p/usr/bin" ] || [ -d "${d}p/bin" ]; then CH="${d}p"; break; fi; done; if [ -z "${d}CH" ]; then echo "❌ Kali chroot not found under /data/local/nhsystem/"; exit 1; fi; grep -q " ${d}CH/proc " /proc/mounts || mount -t proc proc "${d}CH/proc" 2>/dev/null; grep -q " ${d}CH/sys " /proc/mounts || mount -t sysfs sysfs "${d}CH/sys" 2>/dev/null; grep -q " ${d}CH/dev " /proc/mounts || mount -o bind /dev "${d}CH/dev" 2>/dev/null; grep -q " ${d}CH/dev/pts " /proc/mounts || mount -t devpts devpts "${d}CH/dev/pts" 2>/dev/null; CB=${d}(command -v chroot 2>/dev/null || ([ -x /data/adb/magisk/busybox ] && echo "/data/adb/magisk/busybox chroot") || echo "toybox chroot"); exec ${d}CB "${d}CH" /usr/bin/env -i HOME=/root USER=root TERM=xterm-256color LANG=C.UTF-8 PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin /bin/bash -l'
+        su -c 'CH=""; for m in '"${d}"'(awk '\''/\/proc /{print '"${d}"'2}'\'' /proc/mounts 2>/dev/null); do b="'"${d}"'{m%/proc}"; if [ -d "'"${d}"'b/usr/bin" ] || [ -d "'"${d}"'b/bin" ]; then CH="'"${d}"'b"; break; fi; done; [ -z "'"${d}"'CH" ] && for p in /data/local/nhsystem/kali-arm64 /data/local/nhsystem/kali-armhf /data/local/nhsystem/kali-amd64 /data/local/nhsystem/kalifs '"${d}"'(find /data/local/nhsystem /data/local -maxdepth 1 -mindepth 1 2>/dev/null); do if [ -d "'"${d}"'p/usr/bin" ] || [ -d "'"${d}"'p/bin" ]; then CH="'"${d}"'p"; break; fi; done; if [ -z "'"${d}"'CH" ]; then echo "❌ Kali chroot not found under /data/local/nhsystem/"; exit 1; fi; grep -q " '"${d}"'CH/proc " /proc/mounts || mount -t proc proc "'"${d}"'CH/proc" 2>/dev/null; grep -q " '"${d}"'CH/sys " /proc/mounts || mount -t sysfs sysfs "'"${d}"'CH/sys" 2>/dev/null; grep -q " '"${d}"'CH/dev " /proc/mounts || mount -o bind /dev "'"${d}"'CH/dev" 2>/dev/null; grep -q " '"${d}"'CH/dev/pts " /proc/mounts || mount -t devpts devpts "'"${d}"'CH/dev/pts" 2>/dev/null; CB='"${d}"'(command -v chroot 2>/dev/null || ([ -x /data/adb/magisk/busybox ] && echo "/data/adb/magisk/busybox chroot") || echo "toybox chroot"); exec '"${d}"'CB "'"${d}"'CH" /usr/bin/env -i HOME=/root USER=root TERM=xterm-256color LANG=C.UTF-8 PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin /bin/bash -l'
         ;;
     nh-mount|kali-mount)
         ensure_server
         out=${d}(curl -s "${d}BASE/nh/mount")
         if printf '%s' "${d}out" | grep -qiE "chroot not detected|permission is NOT granted" && command -v su >/dev/null 2>&1; then
-            su -c 'CH=""; for p in /data/local/nhsystem/kali-arm64 /data/local/nhsystem/kali-armhf /data/local/nhsystem/kali-amd64 /data/local/nhsystem/kalifs /data/local/nhsystem/*; do if [ -d "${d}p/usr/bin" ] || [ -d "${d}p/bin" ]; then CH="${d}p"; break; fi; done; [ -z "${d}CH" ] && { echo "❌ Kali chroot not found"; exit 1; }; mkdir -p "${d}CH/proc" "${d}CH/sys" "${d}CH/dev" "${d}CH/dev/pts" "${d}CH/sdcard"; grep -q " ${d}CH/proc " /proc/mounts || mount -t proc proc "${d}CH/proc"; grep -q " ${d}CH/sys " /proc/mounts || mount -t sysfs sysfs "${d}CH/sys"; grep -q " ${d}CH/dev " /proc/mounts || mount -o bind /dev "${d}CH/dev"; grep -q " ${d}CH/dev/pts " /proc/mounts || mount -t devpts devpts "${d}CH/dev/pts"; [ -d /sdcard ] && (grep -q " ${d}CH/sdcard " /proc/mounts || mount -o bind /sdcard "${d}CH/sdcard"); echo "✅ MOUNTED_OK (via Termux su): ${d}CH"'
+            su -c 'CH=""; for m in '"${d}"'(awk '\''/\/proc /{print '"${d}"'2}'\'' /proc/mounts 2>/dev/null); do b="'"${d}"'{m%/proc}"; if [ -d "'"${d}"'b/usr/bin" ] || [ -d "'"${d}"'b/bin" ]; then CH="'"${d}"'b"; break; fi; done; [ -z "'"${d}"'CH" ] && for p in /data/local/nhsystem/kali-arm64 /data/local/nhsystem/kali-armhf /data/local/nhsystem/kali-amd64 /data/local/nhsystem/kalifs '"${d}"'(find /data/local/nhsystem /data/local -maxdepth 1 -mindepth 1 2>/dev/null); do if [ -d "'"${d}"'p/usr/bin" ] || [ -d "'"${d}"'p/bin" ]; then CH="'"${d}"'p"; break; fi; done; [ -z "'"${d}"'CH" ] && { echo "❌ Kali chroot not found"; exit 1; }; mkdir -p "'"${d}"'CH/proc" "'"${d}"'CH/sys" "'"${d}"'CH/dev" "'"${d}"'CH/dev/pts" "'"${d}"'CH/sdcard"; grep -q " '"${d}"'CH/proc " /proc/mounts || mount -t proc proc "'"${d}"'CH/proc"; grep -q " '"${d}"'CH/sys " /proc/mounts || mount -t sysfs sysfs "'"${d}"'CH/sys"; grep -q " '"${d}"'CH/dev " /proc/mounts || mount -o bind /dev "'"${d}"'CH/dev"; grep -q " '"${d}"'CH/dev/pts " /proc/mounts || mount -t devpts devpts "'"${d}"'CH/dev/pts"; [ -d /sdcard ] && (grep -q " '"${d}"'CH/sdcard " /proc/mounts || mount -o bind /sdcard "'"${d}"'CH/sdcard"); echo "✅ MOUNTED_OK (via Termux su): '"${d}"'CH"'
         else
             printf '%s\n' "${d}out"
         fi
@@ -765,7 +766,7 @@ object TermuxCliUltraCommands {
         ensure_server
         out=${d}(curl -s "${d}BASE/nh/umount")
         if printf '%s' "${d}out" | grep -qiE "chroot not detected|permission is NOT granted" && command -v su >/dev/null 2>&1; then
-            su -c 'CH=""; for p in /data/local/nhsystem/kali-arm64 /data/local/nhsystem/kali-armhf /data/local/nhsystem/kali-amd64 /data/local/nhsystem/kalifs /data/local/nhsystem/*; do if [ -d "${d}p/usr/bin" ] || [ -d "${d}p/bin" ]; then CH="${d}p"; break; fi; done; [ -z "${d}CH" ] && { echo "❌ Kali chroot not found"; exit 1; }; for sub in /sdcard /dev/pts /dev /sys /proc; do grep -q " ${d}CH${d}sub " /proc/mounts && (umount -l "${d}CH${d}sub" 2>/dev/null || umount "${d}CH${d}sub" 2>/dev/null); done; echo "✅ UNMOUNTED_OK (via Termux su): ${d}CH"'
+            su -c 'CH=""; for m in '"${d}"'(awk '\''/\/proc /{print '"${d}"'2}'\'' /proc/mounts 2>/dev/null); do b="'"${d}"'{m%/proc}"; if [ -d "'"${d}"'b/usr/bin" ] || [ -d "'"${d}"'b/bin" ]; then CH="'"${d}"'b"; break; fi; done; [ -z "'"${d}"'CH" ] && for p in /data/local/nhsystem/kali-arm64 /data/local/nhsystem/kali-armhf /data/local/nhsystem/kali-amd64 /data/local/nhsystem/kalifs '"${d}"'(find /data/local/nhsystem /data/local -maxdepth 1 -mindepth 1 2>/dev/null); do if [ -d "'"${d}"'p/usr/bin" ] || [ -d "'"${d}"'p/bin" ]; then CH="'"${d}"'p"; break; fi; done; [ -z "'"${d}"'CH" ] && { echo "❌ Kali chroot not found"; exit 1; }; for sub in /sdcard /dev/pts /dev /sys /proc; do grep -q " '"${d}"'CH'"${d}"'sub " /proc/mounts && (umount -l "'"${d}"'CH'"${d}"'sub" 2>/dev/null || umount "'"${d}"'CH'"${d}"'sub" 2>/dev/null); done; echo "✅ UNMOUNTED_OK (via Termux su): '"${d}"'CH"'
         else
             printf '%s\n' "${d}out"
         fi
@@ -776,7 +777,7 @@ object TermuxCliUltraCommands {
         if printf '%s' "${d}out" | grep -qiE "chroot not detected|permission is NOT granted" && command -v su >/dev/null 2>&1; then
             tmp_cli="${d}{TMPDIR:-/tmp}/tbrowser_nh_cli_${d}${d}.sh"
             "${d}REAL_CURL" -s "${d}BASE/cli.sh" -o "${d}tmp_cli" 2>/dev/null || cp "${d}0" "${d}tmp_cli" 2>/dev/null
-            su -c "CH=''; for p in /data/local/nhsystem/kali-arm64 /data/local/nhsystem/kali-armhf /data/local/nhsystem/kali-amd64 /data/local/nhsystem/kalifs /data/local/nhsystem/*; do if [ -d \"\${d}p/usr/bin\" ] || [ -d \"\${d}p/bin\" ]; then CH=\"\${d}p\"; break; fi; done; [ -z \"\${d}CH\" ] && { echo '❌ Kali chroot not found'; exit 1; }; mkdir -p \"\${d}CH/usr/local/bin\" && cp '${d}tmp_cli' \"\${d}CH/usr/local/bin/tbrowser\" && chmod 755 \"\${d}CH/usr/local/bin/tbrowser\" && echo \"✅ Installed tbrowser v${d}CLI_VERSION into \${d}CH/usr/local/bin/tbrowser (via Termux su)\""
+            su -c "CH=''; for m in \${d}(awk '/\/proc /{print \$2}' /proc/mounts 2>/dev/null); do b=\"\${d}{m%/proc}\"; if [ -d \"\${d}b/usr/bin\" ] || [ -d \"\${d}b/bin\" ]; then CH=\"\${d}b\"; break; fi; done; [ -z \"\${d}CH\" ] && for p in /data/local/nhsystem/kali-arm64 /data/local/nhsystem/kali-armhf /data/local/nhsystem/kali-amd64 /data/local/nhsystem/kalifs \${d}(find /data/local/nhsystem /data/local -maxdepth 1 -mindepth 1 2>/dev/null); do if [ -d \"\${d}p/usr/bin\" ] || [ -d \"\${d}p/bin\" ]; then CH=\"\${d}p\"; break; fi; done; [ -z \"\${d}CH\" ] && { echo '❌ Kali chroot not found'; exit 1; }; mkdir -p \"\${d}CH/usr/local/bin\" && cp '${d}tmp_cli' \"\${d}CH/usr/local/bin/tbrowser\" && chmod 755 \"\${d}CH/usr/local/bin/tbrowser\" && echo \"✅ Installed tbrowser v${d}CLI_VERSION into \${d}CH/usr/local/bin/tbrowser (via Termux su)\""
             rm -f "${d}tmp_cli" 2>/dev/null
         else
             printf '%s\n' "${d}out"
@@ -788,7 +789,7 @@ object TermuxCliUltraCommands {
         ns2="${d}{2:-8.8.8.8}"
         out=${d}(curl -s -G "${d}BASE/nh/dns-sync" --data-urlencode "ns1=${d}ns1" --data-urlencode "ns2=${d}ns2")
         if printf '%s' "${d}out" | grep -qiE "chroot not detected|permission is NOT granted" && command -v su >/dev/null 2>&1; then
-            su -c "CH=''; for p in /data/local/nhsystem/kali-arm64 /data/local/nhsystem/kali-armhf /data/local/nhsystem/kali-amd64 /data/local/nhsystem/kalifs /data/local/nhsystem/*; do if [ -d \"\${d}p/usr/bin\" ] || [ -d \"\${d}p/bin\" ]; then CH=\"\${d}p\"; break; fi; done; [ -z \"\${d}CH\" ] && { echo '❌ Kali chroot not found'; exit 1; }; printf 'nameserver ${d}ns1\nnameserver ${d}ns2\n' > \"\${d}CH/etc/resolv.conf\" && echo \"✅ Synced DNS into \${d}CH/etc/resolv.conf (via Termux su):\" && cat \"\${d}CH/etc/resolv.conf\""
+            su -c "CH=''; for m in \${d}(awk '/\/proc /{print \$2}' /proc/mounts 2>/dev/null); do b=\"\${d}{m%/proc}\"; if [ -d \"\${d}b/usr/bin\" ] || [ -d \"\${d}b/bin\" ]; then CH=\"\${d}b\"; break; fi; done; [ -z \"\${d}CH\" ] && for p in /data/local/nhsystem/kali-arm64 /data/local/nhsystem/kali-armhf /data/local/nhsystem/kali-amd64 /data/local/nhsystem/kalifs \${d}(find /data/local/nhsystem /data/local -maxdepth 1 -mindepth 1 2>/dev/null); do if [ -d \"\${d}p/usr/bin\" ] || [ -d \"\${d}p/bin\" ]; then CH=\"\${d}p\"; break; fi; done; [ -z \"\${d}CH\" ] && { echo '❌ Kali chroot not found'; exit 1; }; printf 'nameserver ${d}ns1\nnameserver ${d}ns2\n' > \"\${d}CH/etc/resolv.conf\" && echo \"✅ Synced DNS into \${d}CH/etc/resolv.conf (via Termux su):\" && cat \"\${d}CH/etc/resolv.conf\""
         else
             printf '%s\n' "${d}out"
         fi
@@ -901,13 +902,16 @@ object TermuxCliUltraCommands {
         out=${d}(printf '%s' "${d}*" | curl -s -X POST "${d}BASE/nh/exec" -H "Content-Type: text/plain; charset=utf-8" --data-binary @-)
         if printf '%s' "${d}out" | grep -qiE "chroot not detected|permission is NOT granted" && command -v su >/dev/null 2>&1; then
             kcmd="${d}*"
-            su -c "CH=''; for p in /data/local/nhsystem/kali-arm64 /data/local/nhsystem/kali-armhf /data/local/nhsystem/kali-amd64 /data/local/nhsystem/kalifs /data/local/nhsystem/*; do if [ -d \"\${d}p/usr/bin\" ] || [ -d \"\${d}p/bin\" ]; then CH=\"\${d}p\"; break; fi; done; [ -z \"\${d}CH\" ] && { echo '❌ Kali chroot not found'; exit 1; }; CB=\${d}(command -v chroot 2>/dev/null || ([ -x /data/adb/magisk/busybox ] && echo '/data/adb/magisk/busybox chroot') || echo 'toybox chroot'); \${d}CB \"\${d}CH\" /usr/bin/env -i HOME=/root USER=root TERM=xterm-256color LANG=C.UTF-8 PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin /bin/bash -lc '${d}{kcmd//\'/\'\\\'\'}'"
+            su -c "CH=''; for m in \${d}(awk '/\/proc /{print \$2}' /proc/mounts 2>/dev/null); do b=\"\${d}{m%/proc}\"; if [ -d \"\${d}b/usr/bin\" ] || [ -d \"\${d}b/bin\" ]; then CH=\"\${d}b\"; break; fi; done; [ -z \"\${d}CH\" ] && for p in /data/local/nhsystem/kali-arm64 /data/local/nhsystem/kali-armhf /data/local/nhsystem/kali-amd64 /data/local/nhsystem/kalifs \${d}(find /data/local/nhsystem /data/local -maxdepth 1 -mindepth 1 2>/dev/null); do if [ -d \"\${d}p/usr/bin\" ] || [ -d \"\${d}p/bin\" ]; then CH=\"\${d}p\"; break; fi; done; [ -z \"\${d}CH\" ] && { echo '❌ Kali chroot not found'; exit 1; }; CB=\${d}(command -v chroot 2>/dev/null || ([ -x /data/adb/magisk/busybox ] && echo '/data/adb/magisk/busybox chroot') || echo 'toybox chroot'); \${d}CB \"\${d}CH\" /usr/bin/env -i HOME=/root USER=root TERM=xterm-256color LANG=C.UTF-8 PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin /bin/bash -lc '${d}{kcmd//\'/\'\\\'\'}'"
         else
             printf '%s\n' "${d}out"
         fi
         ;;
 
-    # ===== [20] Kali NetHunter Proxify + Tinyproxy Target-Website Capture Bridge (v6.8) =====
+    # ===== [20] Kali NetHunter Proxify + Tinyproxy Target-Website Capture Bridge (v6.9) =====
+    proxify-ca)
+        exec "${d}0" proxify ca "${d}@"
+        ;;
     proxify-capture)
         exec "${d}0" proxify capture "${d}@"
         ;;
@@ -1019,7 +1023,7 @@ object TermuxCliUltraCommands {
                         echo ""
                     elif command -v su >/dev/null 2>&1; then
                         echo "[*] Starting target-scoped Tinyproxy + Proxify for ${d}norm_dom via Termux su..."
-                        su -c "CH=''; for p in /data/local/nhsystem/kali-arm64 /data/local/nhsystem/kali-armhf /data/local/nhsystem/kali-amd64 /data/local/nhsystem/kalifs /data/local/nhsystem/*; do if [ -d \"\${d}p/usr/bin\" ] || [ -d \"\${d}p/bin\" ]; then CH=\"\${d}p\"; break; fi; done; [ -z \"\${d}CH\" ] && { echo '❌ Kali chroot not found'; exit 1; }; grep -q \" \${d}CH/proc \" /proc/mounts || mount -t proc proc \"\${d}CH/proc\" 2>/dev/null; grep -q \" \${d}CH/sys \" /proc/mounts || mount -t sysfs sysfs \"\${d}CH/sys\" 2>/dev/null; grep -q \" \${d}CH/dev \" /proc/mounts || mount -o bind /dev \"\${d}CH/dev\" 2>/dev/null; grep -q \" \${d}CH/dev/pts \" /proc/mounts || mount -t devpts devpts \"\${d}CH/dev/pts\" 2>/dev/null; CB=\${d}(command -v chroot 2>/dev/null || ([ -x /data/adb/magisk/busybox ] && echo '/data/adb/magisk/busybox chroot') || echo 'toybox chroot'); \${d}CB \"\${d}CH\" /usr/bin/env -i HOME=/root USER=root PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/root/go/bin /bin/bash -c \"pkill -9 tinyproxy 2>/dev/null; pkill -9 proxify 2>/dev/null; mkdir -p '${d}site_dir'; : > /root/proxify_live.log; [ -f /etc/tinyproxy/tinyproxy.conf ] && sed -i 's/^User .*/User root/; s/^Group .*/Group root/' /etc/tinyproxy/tinyproxy.conf; command -v tinyproxy >/dev/null 2>&1 && nohup tinyproxy -d >/root/tinyproxy.log 2>&1 </dev/null & sleep 0.6; PBIN=\\\${d}(command -v proxify 2>/dev/null || echo /root/go/bin/proxify); nohup \\\"\\\${d}PBIN\\\" -http-addr '${d}p_addr' ${d}hp_flag -o '${d}site_dir' -v >/root/proxify_live.log 2>&1 </dev/null & sleep 1.2; head -n 15 /root/proxify_live.log\""
+                        su -c "CH=''; for m in \${d}(awk '/\/proc /{print \$2}' /proc/mounts 2>/dev/null); do b=\"\${d}{m%/proc}\"; if [ -d \"\${d}b/usr/bin\" ] || [ -d \"\${d}b/bin\" ]; then CH=\"\${d}b\"; break; fi; done; [ -z \"\${d}CH\" ] && for p in /data/local/nhsystem/kali-arm64 /data/local/nhsystem/kali-armhf /data/local/nhsystem/kali-amd64 /data/local/nhsystem/kalifs \${d}(find /data/local/nhsystem /data/local -maxdepth 1 -mindepth 1 2>/dev/null); do if [ -d \"\${d}p/usr/bin\" ] || [ -d \"\${d}p/bin\" ]; then CH=\"\${d}p\"; break; fi; done; [ -z \"\${d}CH\" ] && { echo '❌ Kali chroot not found'; exit 1; }; grep -q \" \${d}CH/proc \" /proc/mounts || mount -t proc proc \"\${d}CH/proc\" 2>/dev/null; grep -q \" \${d}CH/sys \" /proc/mounts || mount -t sysfs sysfs \"\${d}CH/sys\" 2>/dev/null; grep -q \" \${d}CH/dev \" /proc/mounts || mount -o bind /dev \"\${d}CH/dev\" 2>/dev/null; grep -q \" \${d}CH/dev/pts \" /proc/mounts || mount -t devpts devpts \"\${d}CH/dev/pts\" 2>/dev/null; CB=\${d}(command -v chroot 2>/dev/null || ([ -x /data/adb/magisk/busybox ] && echo '/data/adb/magisk/busybox chroot') || echo 'toybox chroot'); \${d}CB \"\${d}CH\" /usr/bin/env -i HOME=/root USER=root PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/root/go/bin /bin/bash -c \"pkill -9 tinyproxy 2>/dev/null; pkill -9 proxify 2>/dev/null; mkdir -p '${d}site_dir'; : > /root/proxify_live.log; [ -f /etc/tinyproxy/tinyproxy.conf ] && sed -i 's/^User .*/User root/; s/^Group .*/Group root/' /etc/tinyproxy/tinyproxy.conf; command -v tinyproxy >/dev/null 2>&1 && nohup tinyproxy -d >/root/tinyproxy.log 2>&1 </dev/null & sleep 0.6; PBIN=\\\${d}(command -v proxify 2>/dev/null || echo /root/go/bin/proxify); nohup \\\"\\\${d}PBIN\\\" -http-addr '${d}p_addr' ${d}hp_flag -o '${d}site_dir' -v >/root/proxify_live.log 2>&1 </dev/null & sleep 1.2; head -n 15 /root/proxify_live.log\""
                         echo "[*] Routing ONLY ${d}norm_dom (+ *.${d}norm_dom) traffic -> ${d}p_addr..."
                         curl -s -G "${d}BASE/nh/proxify/route" --data-urlencode "action=on" --data-urlencode "addr=${d}p_addr" --data-urlencode "domain=${d}norm_dom"
                         echo ""
@@ -1096,7 +1100,7 @@ object TermuxCliUltraCommands {
                         echo ""
                     elif command -v su >/dev/null 2>&1; then
                         echo "[*] Starting Tinyproxy + Proxify inside Kali NetHunter chroot via Termux su..."
-                        su -c "CH=''; for p in /data/local/nhsystem/kali-arm64 /data/local/nhsystem/kali-armhf /data/local/nhsystem/kali-amd64 /data/local/nhsystem/kalifs /data/local/nhsystem/*; do if [ -d \"\${d}p/usr/bin\" ] || [ -d \"\${d}p/bin\" ]; then CH=\"\${d}p\"; break; fi; done; [ -z \"\${d}CH\" ] && { echo '❌ Kali chroot not found'; exit 1; }; grep -q \" \${d}CH/proc \" /proc/mounts || mount -t proc proc \"\${d}CH/proc\" 2>/dev/null; grep -q \" \${d}CH/sys \" /proc/mounts || mount -t sysfs sysfs \"\${d}CH/sys\" 2>/dev/null; grep -q \" \${d}CH/dev \" /proc/mounts || mount -o bind /dev \"\${d}CH/dev\" 2>/dev/null; grep -q \" \${d}CH/dev/pts \" /proc/mounts || mount -t devpts devpts \"\${d}CH/dev/pts\" 2>/dev/null; CB=\${d}(command -v chroot 2>/dev/null || ([ -x /data/adb/magisk/busybox ] && echo '/data/adb/magisk/busybox chroot') || echo 'toybox chroot'); \${d}CB \"\${d}CH\" /usr/bin/env -i HOME=/root USER=root PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/root/go/bin /bin/bash -c \"pkill -9 tinyproxy 2>/dev/null; pkill -9 proxify 2>/dev/null; mkdir -p '${d}p_dir'; : > /root/proxify_live.log; [ -f /etc/tinyproxy/tinyproxy.conf ] && sed -i 's/^User .*/User root/; s/^Group .*/Group root/' /etc/tinyproxy/tinyproxy.conf; command -v tinyproxy >/dev/null 2>&1 && nohup tinyproxy -d >/root/tinyproxy.log 2>&1 </dev/null & sleep 0.6; PBIN=\\\${d}(command -v proxify 2>/dev/null || echo /root/go/bin/proxify); nohup \\\"\\\${d}PBIN\\\" -http-addr '${d}p_addr' ${d}hp_flag -o '${d}p_dir' -v >/root/proxify_live.log 2>&1 </dev/null & sleep 1.2; head -n 20 /root/proxify_live.log\""
+                        su -c "CH=''; for m in \${d}(awk '/\/proc /{print \$2}' /proc/mounts 2>/dev/null); do b=\"\${d}{m%/proc}\"; if [ -d \"\${d}b/usr/bin\" ] || [ -d \"\${d}b/bin\" ]; then CH=\"\${d}b\"; break; fi; done; [ -z \"\${d}CH\" ] && for p in /data/local/nhsystem/kali-arm64 /data/local/nhsystem/kali-armhf /data/local/nhsystem/kali-amd64 /data/local/nhsystem/kalifs \${d}(find /data/local/nhsystem /data/local -maxdepth 1 -mindepth 1 2>/dev/null); do if [ -d \"\${d}p/usr/bin\" ] || [ -d \"\${d}p/bin\" ]; then CH=\"\${d}p\"; break; fi; done; [ -z \"\${d}CH\" ] && { echo '❌ Kali chroot not found'; exit 1; }; grep -q \" \${d}CH/proc \" /proc/mounts || mount -t proc proc \"\${d}CH/proc\" 2>/dev/null; grep -q \" \${d}CH/sys \" /proc/mounts || mount -t sysfs sysfs \"\${d}CH/sys\" 2>/dev/null; grep -q \" \${d}CH/dev \" /proc/mounts || mount -o bind /dev \"\${d}CH/dev\" 2>/dev/null; grep -q \" \${d}CH/dev/pts \" /proc/mounts || mount -t devpts devpts \"\${d}CH/dev/pts\" 2>/dev/null; CB=\${d}(command -v chroot 2>/dev/null || ([ -x /data/adb/magisk/busybox ] && echo '/data/adb/magisk/busybox chroot') || echo 'toybox chroot'); \${d}CB \"\${d}CH\" /usr/bin/env -i HOME=/root USER=root PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/root/go/bin /bin/bash -c \"pkill -9 tinyproxy 2>/dev/null; pkill -9 proxify 2>/dev/null; mkdir -p '${d}p_dir'; : > /root/proxify_live.log; [ -f /etc/tinyproxy/tinyproxy.conf ] && sed -i 's/^User .*/User root/; s/^Group .*/Group root/' /etc/tinyproxy/tinyproxy.conf; command -v tinyproxy >/dev/null 2>&1 && nohup tinyproxy -d >/root/tinyproxy.log 2>&1 </dev/null & sleep 0.6; PBIN=\\\${d}(command -v proxify 2>/dev/null || echo /root/go/bin/proxify); nohup \\\"\\\${d}PBIN\\\" -http-addr '${d}p_addr' ${d}hp_flag -o '${d}p_dir' -v >/root/proxify_live.log 2>&1 </dev/null & sleep 1.2; head -n 20 /root/proxify_live.log\""
                         echo "[*] Routing tbrowser WebView + Headless traffic -> ${d}p_addr (scope: ${d}{norm_dom:-ALL})..."
                         curl -s -G "${d}BASE/nh/proxify/route" --data-urlencode "action=on" --data-urlencode "addr=${d}p_addr" --data-urlencode "domain=${d}norm_dom"
                         echo ""
@@ -1134,6 +1138,33 @@ object TermuxCliUltraCommands {
                 curl -s -G "${d}BASE/nh/proxify/route" --data-urlencode "action=off"
                 echo ""
                 ;;
+            ca|cert|cacert)
+                ensure_server
+                out=${d}(curl -s "${d}BASE/nh/proxify/ca")
+                if printf '%s' "${d}out" | grep -qiE "chroot not detected|permission is NOT granted"; then
+                    if [ "${d}TB_ENV" = "kali-chroot" ]; then
+                        ca_src=""
+                        for c in /root/.config/proxify/cacert.pem /root/.proxify/cacert.pem; do
+                            [ -f "${d}c" ] && { ca_src="${d}c"; break; }
+                        done
+                        if [ -z "${d}ca_src" ]; then
+                            echo "[!] Proxify CA cert not generated yet. Run 'tbrowser proxify capture example.com' once first."
+                            exit 1
+                        fi
+                        mkdir -p /sdcard/Download 2>/dev/null || true
+                        cp -f "${d}ca_src" /sdcard/Download/proxify_ca.crt 2>/dev/null || cp -f "${d}ca_src" /root/proxify_ca.crt
+                        echo "✅ Exported Proxify CA -> /sdcard/Download/proxify_ca.crt (also /root/.config/proxify/cacert.pem)"
+                        command -v openssl >/dev/null 2>&1 && echo "   OpenSSL hash: ${d}(openssl x509 -inform PEM -subject_hash_old -in "${d}ca_src" 2>/dev/null | head -n 1).0"
+                        echo "   Install in Android Settings -> Security -> Encryption & credentials -> Install a certificate -> CA certificate"
+                    elif command -v su >/dev/null 2>&1; then
+                        su -c "CH=''; for m in \${d}(awk '/\/proc /{print \$2}' /proc/mounts 2>/dev/null); do b=\"\${d}{m%/proc}\"; if [ -d \"\${d}b/usr/bin\" ] || [ -d \"\${d}b/bin\" ]; then CH=\"\${d}b\"; break; fi; done; [ -z \"\${d}CH\" ] && for p in /data/local/nhsystem/kali-arm64 /data/local/nhsystem/kali-armhf /data/local/nhsystem/kali-amd64 /data/local/nhsystem/kalifs \${d}(find /data/local/nhsystem /data/local -maxdepth 1 -mindepth 1 2>/dev/null); do if [ -d \"\${d}p/usr/bin\" ] || [ -d \"\${d}p/bin\" ]; then CH=\"\${d}p\"; break; fi; done; [ -z \"\${d}CH\" ] && { echo '❌ Kali chroot not found'; exit 1; }; CA=\"\${d}CH/root/.config/proxify/cacert.pem\"; [ -f \"\${d}CA\" ] || CA=\"\${d}CH/root/.proxify/cacert.pem\"; if [ ! -f \"\${d}CA\" ]; then echo '❌ Proxify CA not generated yet at /root/.config/proxify/cacert.pem'; exit 1; fi; mkdir -p /sdcard/Download && cp -f \"\${d}CA\" /sdcard/Download/proxify_ca.crt && echo '✅ Exported Proxify CA -> /sdcard/Download/proxify_ca.crt' && echo '   Install in Android Settings -> Security -> Encryption & credentials -> Install a certificate -> CA certificate'"
+                    else
+                        printf '%s\n' "${d}out"
+                    fi
+                else
+                    printf '%s\n' "${d}out"
+                fi
+                ;;
             live|stream|tail)
                 arg1="${d}1"
                 log_f="/root/proxify_live.log"
@@ -1150,15 +1181,15 @@ object TermuxCliUltraCommands {
                 if [ "${d}TB_ENV" = "kali-chroot" ]; then
                     touch "${d}log_f" 2>/dev/null || true
                     if [ -n "${d}flt" ]; then
-                        tail -n 60 -f "${d}log_f" | grep --line-buffered -iF "${d}flt"
+                        tail -n 60 -f "${d}log_f" | grep -a --line-buffered -iF "${d}flt"
                     else
                         tail -n 40 -f "${d}log_f"
                     fi
                 elif command -v su >/dev/null 2>&1; then
                     if [ -n "${d}flt" ]; then
-                        su -c "CH=''; for p in /data/local/nhsystem/kali-arm64 /data/local/nhsystem/kali-armhf /data/local/nhsystem/kali-amd64 /data/local/nhsystem/kalifs /data/local/nhsystem/*; do if [ -d \"\${d}p/usr/bin\" ] || [ -d \"\${d}p/bin\" ]; then CH=\"\${d}p\"; break; fi; done; [ -z \"\${d}CH\" ] && { echo '❌ Kali chroot not found'; exit 1; }; LF=\"\${d}CH${d}log_f\"; touch \"\${d}LF\" 2>/dev/null; tail -n 60 -f \"\${d}LF\"" | grep --line-buffered -iF "${d}flt"
+                        su -c "CH=''; for m in \${d}(awk '/\/proc /{print \$2}' /proc/mounts 2>/dev/null); do b=\"\${d}{m%/proc}\"; if [ -d \"\${d}b/usr/bin\" ] || [ -d \"\${d}b/bin\" ]; then CH=\"\${d}b\"; break; fi; done; [ -z \"\${d}CH\" ] && for p in /data/local/nhsystem/kali-arm64 /data/local/nhsystem/kali-armhf /data/local/nhsystem/kali-amd64 /data/local/nhsystem/kalifs \${d}(find /data/local/nhsystem /data/local -maxdepth 1 -mindepth 1 2>/dev/null); do if [ -d \"\${d}p/usr/bin\" ] || [ -d \"\${d}p/bin\" ]; then CH=\"\${d}p\"; break; fi; done; [ -z \"\${d}CH\" ] && { echo '❌ Kali chroot not found'; exit 1; }; LF=\"\${d}CH${d}log_f\"; touch \"\${d}LF\" 2>/dev/null; tail -n 60 -f \"\${d}LF\"" | grep -a --line-buffered -iF "${d}flt"
                     else
-                        su -c "CH=''; for p in /data/local/nhsystem/kali-arm64 /data/local/nhsystem/kali-armhf /data/local/nhsystem/kali-amd64 /data/local/nhsystem/kalifs /data/local/nhsystem/*; do if [ -d \"\${d}p/usr/bin\" ] || [ -d \"\${d}p/bin\" ]; then CH=\"\${d}p\"; break; fi; done; [ -z \"\${d}CH\" ] && { echo '❌ Kali chroot not found'; exit 1; }; LF=\"\${d}CH${d}log_f\"; touch \"\${d}LF\" 2>/dev/null; tail -n 40 -f \"\${d}LF\""
+                        su -c "CH=''; for m in \${d}(awk '/\/proc /{print \$2}' /proc/mounts 2>/dev/null); do b=\"\${d}{m%/proc}\"; if [ -d \"\${d}b/usr/bin\" ] || [ -d \"\${d}b/bin\" ]; then CH=\"\${d}b\"; break; fi; done; [ -z \"\${d}CH\" ] && for p in /data/local/nhsystem/kali-arm64 /data/local/nhsystem/kali-armhf /data/local/nhsystem/kali-amd64 /data/local/nhsystem/kalifs \${d}(find /data/local/nhsystem /data/local -maxdepth 1 -mindepth 1 2>/dev/null); do if [ -d \"\${d}p/usr/bin\" ] || [ -d \"\${d}p/bin\" ]; then CH=\"\${d}p\"; break; fi; done; [ -z \"\${d}CH\" ] && { echo '❌ Kali chroot not found'; exit 1; }; LF=\"\${d}CH${d}log_f\"; touch \"\${d}LF\" 2>/dev/null; tail -n 40 -f \"\${d}LF\""
                     fi
                 else
                     ensure_server
@@ -1190,7 +1221,7 @@ object TermuxCliUltraCommands {
                     if [ "${d}TB_ENV" = "kali-chroot" ]; then
                         echo "=== Live Proxify Log (/root/proxify_live.log) ==="
                         if [ -n "${d}norm_dom" ]; then
-                            grep -iF "${d}norm_dom" /root/proxify_live.log 2>/dev/null | tail -n "${d}n_lines" || echo "(no matching lines yet)"
+                            grep -iaF "${d}norm_dom" /root/proxify_live.log 2>/dev/null | tail -n "${d}n_lines" || echo "(no matching lines yet)"
                         else
                             tail -n "${d}n_lines" /root/proxify_live.log 2>/dev/null || echo "(no live log yet)"
                         fi
@@ -1198,7 +1229,7 @@ object TermuxCliUltraCommands {
                         echo "=== Saved Files in ${d}sub_dir ==="
                         [ -d "${d}sub_dir" ] && ls -lt "${d}sub_dir" 2>/dev/null | head -n 31 || ls -lt /root/proxify_logs 2>/dev/null | head -n 31 || echo "(no saved logs yet)"
                     elif command -v su >/dev/null 2>&1; then
-                        su -c "CH=''; for p in /data/local/nhsystem/kali-arm64 /data/local/nhsystem/kali-armhf /data/local/nhsystem/kali-amd64 /data/local/nhsystem/kalifs /data/local/nhsystem/*; do if [ -d \"\${d}p/usr/bin\" ] || [ -d \"\${d}p/bin\" ]; then CH=\"\${d}p\"; break; fi; done; [ -z \"\${d}CH\" ] && { echo '❌ Kali chroot not found'; exit 1; }; echo '=== Live Proxify Log ==='; tail -n ${d}n_lines \"\${d}CH/root/proxify_live.log\" 2>/dev/null || echo '(empty)'; echo ''; echo '=== Saved Files (${d}sub_dir) ==='; if [ -d \"\${d}CH${d}sub_dir\" ]; then ls -lt \"\${d}CH${d}sub_dir\" 2>/dev/null | head -n 31; else ls -lt \"\${d}CH/root/proxify_logs\" 2>/dev/null | head -n 31; fi"
+                        su -c "CH=''; for m in \${d}(awk '/\/proc /{print \$2}' /proc/mounts 2>/dev/null); do b=\"\${d}{m%/proc}\"; if [ -d \"\${d}b/usr/bin\" ] || [ -d \"\${d}b/bin\" ]; then CH=\"\${d}b\"; break; fi; done; [ -z \"\${d}CH\" ] && for p in /data/local/nhsystem/kali-arm64 /data/local/nhsystem/kali-armhf /data/local/nhsystem/kali-amd64 /data/local/nhsystem/kalifs \${d}(find /data/local/nhsystem /data/local -maxdepth 1 -mindepth 1 2>/dev/null); do if [ -d \"\${d}p/usr/bin\" ] || [ -d \"\${d}p/bin\" ]; then CH=\"\${d}p\"; break; fi; done; [ -z \"\${d}CH\" ] && { echo '❌ Kali chroot not found'; exit 1; }; echo '=== Live Proxify Log ==='; tail -n ${d}n_lines \"\${d}CH/root/proxify_live.log\" 2>/dev/null || echo '(empty)'; echo ''; echo '=== Saved Files (${d}sub_dir) ==='; if [ -d \"\${d}CH${d}sub_dir\" ]; then ls -lt \"\${d}CH${d}sub_dir\" 2>/dev/null | head -n 31; else ls -lt \"\${d}CH/root/proxify_logs\" 2>/dev/null | head -n 31; fi"
                     else
                         printf '%s\n' "${d}out"
                     fi
@@ -1221,10 +1252,10 @@ object TermuxCliUltraCommands {
                     norm_dom=${d}(_tb_norm_dom "${d}dom")
                     [ -n "${d}norm_dom" ] && [ "${d}norm_dom" != "all" ] && sub_dir="/root/proxify_logs/${d}norm_dom"
                     if [ "${d}TB_ENV" = "kali-chroot" ]; then
-                        grep -rnIF -- "${d}kw" "${d}sub_dir" 2>/dev/null | head -n 60 || echo "(no matches)"
+                        grep -rnIFa -- "${d}kw" "${d}sub_dir" 2>/dev/null | head -n 60 || echo "(no matches)"
                     elif command -v su >/dev/null 2>&1; then
                         kw_esc="${d}{kw//\'/\'\\\'\'}"
-                        su -c "CH=''; for p in /data/local/nhsystem/kali-arm64 /data/local/nhsystem/kali-armhf /data/local/nhsystem/kali-amd64 /data/local/nhsystem/kalifs /data/local/nhsystem/*; do if [ -d \"\${d}p/usr/bin\" ] || [ -d \"\${d}p/bin\" ]; then CH=\"\${d}p\"; break; fi; done; [ -z \"\${d}CH\" ] && { echo '❌ Kali chroot not found'; exit 1; }; grep -rnIF -- '${d}kw_esc' \"\${d}CH${d}sub_dir\" 2>/dev/null | head -n 60 || echo '(no matches)'"
+                        su -c "CH=''; for m in \${d}(awk '/\/proc /{print \$2}' /proc/mounts 2>/dev/null); do b=\"\${d}{m%/proc}\"; if [ -d \"\${d}b/usr/bin\" ] || [ -d \"\${d}b/bin\" ]; then CH=\"\${d}b\"; break; fi; done; [ -z \"\${d}CH\" ] && for p in /data/local/nhsystem/kali-arm64 /data/local/nhsystem/kali-armhf /data/local/nhsystem/kali-amd64 /data/local/nhsystem/kalifs \${d}(find /data/local/nhsystem /data/local -maxdepth 1 -mindepth 1 2>/dev/null); do if [ -d \"\${d}p/usr/bin\" ] || [ -d \"\${d}p/bin\" ]; then CH=\"\${d}p\"; break; fi; done; [ -z \"\${d}CH\" ] && { echo '❌ Kali chroot not found'; exit 1; }; grep -rnIFa -- '${d}kw_esc' \"\${d}CH${d}sub_dir\" 2>/dev/null | head -n 60 || echo '(no matches)'"
                     else
                         printf '%s\n' "${d}out"
                     fi
@@ -1238,9 +1269,9 @@ object TermuxCliUltraCommands {
                 if printf '%s' "${d}out" | grep -qiE "chroot not detected|permission is NOT granted"; then
                     if [ "${d}TB_ENV" = "kali-chroot" ]; then
                         echo "=== Captured Website Folders (/root/proxify_logs) ==="
-                        for d_item in /root/proxify_logs/*/; do [ -d "${d}d_item" ] && echo "  • ${d}(basename "${d}d_item")  (${d}(find "${d}d_item" -maxdepth 2 -type f 2>/dev/null | wc -l) files)"; done
+                        for d_item in ${d}(find /root/proxify_logs -maxdepth 1 -mindepth 1 -type d 2>/dev/null); do [ -d "${d}d_item" ] && echo "  • ${d}(basename "${d}d_item")  (${d}(find "${d}d_item" -maxdepth 2 -type f 2>/dev/null | wc -l) files)"; done
                     elif command -v su >/dev/null 2>&1; then
-                        su -c "CH=''; for p in /data/local/nhsystem/kali-arm64 /data/local/nhsystem/kali-armhf /data/local/nhsystem/kali-amd64 /data/local/nhsystem/kalifs /data/local/nhsystem/*; do if [ -d \"\${d}p/usr/bin\" ] || [ -d \"\${d}p/bin\" ]; then CH=\"\${d}p\"; break; fi; done; [ -z \"\${d}CH\" ] && { echo '❌ Kali chroot not found'; exit 1; }; echo '=== Captured Website Folders (/root/proxify_logs) ==='; for d_item in \"\${d}CH/root/proxify_logs\"/*/; do [ -d \"\${d}d_item\" ] && echo \"  • \${d}(basename \"\${d}d_item\")  (\${d}(find \"\${d}d_item\" -maxdepth 2 -type f 2>/dev/null | wc -l) files)\"; done"
+                        su -c "CH=''; for m in \${d}(awk '/\/proc /{print \$2}' /proc/mounts 2>/dev/null); do b=\"\${d}{m%/proc}\"; if [ -d \"\${d}b/usr/bin\" ] || [ -d \"\${d}b/bin\" ]; then CH=\"\${d}b\"; break; fi; done; [ -z \"\${d}CH\" ] && for p in /data/local/nhsystem/kali-arm64 /data/local/nhsystem/kali-armhf /data/local/nhsystem/kali-amd64 /data/local/nhsystem/kalifs \${d}(find /data/local/nhsystem /data/local -maxdepth 1 -mindepth 1 2>/dev/null); do if [ -d \"\${d}p/usr/bin\" ] || [ -d \"\${d}p/bin\" ]; then CH=\"\${d}p\"; break; fi; done; [ -z \"\${d}CH\" ] && { echo '❌ Kali chroot not found'; exit 1; }; echo '=== Captured Website Folders (/root/proxify_logs) ==='; for d_item in \${d}(find \"\${d}CH/root/proxify_logs\" -maxdepth 1 -mindepth 1 -type d 2>/dev/null); do [ -d \"\${d}d_item\" ] && echo \"  • \${d}(basename \"\${d}d_item\")  (\${d}(find \"\${d}d_item\" -maxdepth 2 -type f 2>/dev/null | wc -l) files)\"; done"
                     else
                         printf '%s\n' "${d}out"
                     fi
@@ -1264,7 +1295,7 @@ object TermuxCliUltraCommands {
                     if [ "${d}TB_ENV" = "kali-chroot" ]; then
                         mkdir -p "${d}dest/${d}out_sub" && cp -rf "${d}src_dir/." "${d}dest/${d}out_sub/" 2>/dev/null && echo "[✓] Exported ${d}src_dir -> ${d}dest/${d}out_sub" || echo "[!] Export failed (no files in ${d}src_dir)"
                     elif command -v su >/dev/null 2>&1; then
-                        su -c "CH=''; for p in /data/local/nhsystem/kali-arm64 /data/local/nhsystem/kali-armhf /data/local/nhsystem/kali-amd64 /data/local/nhsystem/kalifs /data/local/nhsystem/*; do if [ -d \"\${d}p/usr/bin\" ] || [ -d \"\${d}p/bin\" ]; then CH=\"\${d}p\"; break; fi; done; [ -z \"\${d}CH\" ] && { echo '❌ Kali chroot not found'; exit 1; }; mkdir -p '${d}dest/${d}out_sub' && cp -rf \"\${d}CH${d}src_dir/.\" '${d}dest/${d}out_sub/' 2>/dev/null && echo '[✓] Exported ${d}src_dir -> ${d}dest/${d}out_sub' || echo '[!] Export failed (no files in ${d}src_dir)'"
+                        su -c "CH=''; for m in \${d}(awk '/\/proc /{print \$2}' /proc/mounts 2>/dev/null); do b=\"\${d}{m%/proc}\"; if [ -d \"\${d}b/usr/bin\" ] || [ -d \"\${d}b/bin\" ]; then CH=\"\${d}b\"; break; fi; done; [ -z \"\${d}CH\" ] && for p in /data/local/nhsystem/kali-arm64 /data/local/nhsystem/kali-armhf /data/local/nhsystem/kali-amd64 /data/local/nhsystem/kalifs \${d}(find /data/local/nhsystem /data/local -maxdepth 1 -mindepth 1 2>/dev/null); do if [ -d \"\${d}p/usr/bin\" ] || [ -d \"\${d}p/bin\" ]; then CH=\"\${d}p\"; break; fi; done; [ -z \"\${d}CH\" ] && { echo '❌ Kali chroot not found'; exit 1; }; mkdir -p '${d}dest/${d}out_sub' && cp -rf \"\${d}CH${d}src_dir/.\" '${d}dest/${d}out_sub/' 2>/dev/null && echo '[✓] Exported ${d}src_dir -> ${d}dest/${d}out_sub' || echo '[!] Export failed (no files in ${d}src_dir)'"
                     else
                         printf '%s\n' "${d}out"
                     fi
@@ -1288,7 +1319,7 @@ object TermuxCliUltraCommands {
                     if [ "${d}TB_ENV" = "kali-chroot" ]; then
                         cat "${d}sub_dir/${d}fname" 2>/dev/null || cat "/root/proxify_logs/${d}fname" 2>/dev/null || echo "[!] File not found: ${d}fname"
                     elif command -v su >/dev/null 2>&1; then
-                        su -c "CH=''; for p in /data/local/nhsystem/kali-arm64 /data/local/nhsystem/kali-armhf /data/local/nhsystem/kali-amd64 /data/local/nhsystem/kalifs /data/local/nhsystem/*; do if [ -d \"\${d}p/usr/bin\" ] || [ -d \"\${d}p/bin\" ]; then CH=\"\${d}p\"; break; fi; done; [ -z \"\${d}CH\" ] && { echo '❌ Kali chroot not found'; exit 1; }; cat \"\${d}CH${d}sub_dir/${d}fname\" 2>/dev/null || cat \"\${d}CH/root/proxify_logs/${d}fname\" 2>/dev/null || echo '[!] File not found'"
+                        su -c "CH=''; for m in \${d}(awk '/\/proc /{print \$2}' /proc/mounts 2>/dev/null); do b=\"\${d}{m%/proc}\"; if [ -d \"\${d}b/usr/bin\" ] || [ -d \"\${d}b/bin\" ]; then CH=\"\${d}b\"; break; fi; done; [ -z \"\${d}CH\" ] && for p in /data/local/nhsystem/kali-arm64 /data/local/nhsystem/kali-armhf /data/local/nhsystem/kali-amd64 /data/local/nhsystem/kalifs \${d}(find /data/local/nhsystem /data/local -maxdepth 1 -mindepth 1 2>/dev/null); do if [ -d \"\${d}p/usr/bin\" ] || [ -d \"\${d}p/bin\" ]; then CH=\"\${d}p\"; break; fi; done; [ -z \"\${d}CH\" ] && { echo '❌ Kali chroot not found'; exit 1; }; cat \"\${d}CH${d}sub_dir/${d}fname\" 2>/dev/null || cat \"\${d}CH/root/proxify_logs/${d}fname\" 2>/dev/null || echo '[!] File not found'"
                     else
                         printf '%s\n' "${d}out"
                     fi
@@ -1312,11 +1343,11 @@ object TermuxCliUltraCommands {
                     clr_dir="${d}p_dir"
                     [ -n "${d}norm_dom" ] && clr_dir="/root/proxify_logs/${d}norm_dom"
                     if [ "${d}TB_ENV" = "kali-chroot" ]; then
-                        rm -rf "${d}clr_dir"/* 2>/dev/null || true
+                        find "${d}clr_dir" -mindepth 1 -maxdepth 1 -exec rm -rf {} + 2>/dev/null || true
                         : > /root/proxify_live.log 2>/dev/null || true
                         echo "[✓] Cleared Proxify logs in ${d}clr_dir"
                     elif command -v su >/dev/null 2>&1; then
-                        su -c "CH=''; for p in /data/local/nhsystem/kali-arm64 /data/local/nhsystem/kali-armhf /data/local/nhsystem/kali-amd64 /data/local/nhsystem/kalifs /data/local/nhsystem/*; do if [ -d \"\${d}p/usr/bin\" ] || [ -d \"\${d}p/bin\" ]; then CH=\"\${d}p\"; break; fi; done; [ -z \"\${d}CH\" ] && { echo '❌ Kali chroot not found'; exit 1; }; rm -rf \"\${d}CH${d}clr_dir\"/* 2>/dev/null; : > \"\${d}CH/root/proxify_live.log\" 2>/dev/null; echo '[✓] Cleared Proxify logs in ${d}clr_dir'"
+                        su -c "CH=''; for m in \${d}(awk '/\/proc /{print \$2}' /proc/mounts 2>/dev/null); do b=\"\${d}{m%/proc}\"; if [ -d \"\${d}b/usr/bin\" ] || [ -d \"\${d}b/bin\" ]; then CH=\"\${d}b\"; break; fi; done; [ -z \"\${d}CH\" ] && for p in /data/local/nhsystem/kali-arm64 /data/local/nhsystem/kali-armhf /data/local/nhsystem/kali-amd64 /data/local/nhsystem/kalifs \${d}(find /data/local/nhsystem /data/local -maxdepth 1 -mindepth 1 2>/dev/null); do if [ -d \"\${d}p/usr/bin\" ] || [ -d \"\${d}p/bin\" ]; then CH=\"\${d}p\"; break; fi; done; [ -z \"\${d}CH\" ] && { echo '❌ Kali chroot not found'; exit 1; }; find \"\${d}CH${d}clr_dir\" -mindepth 1 -maxdepth 1 -exec rm -rf {} + 2>/dev/null; : > \"\${d}CH/root/proxify_live.log\" 2>/dev/null; echo '[✓] Cleared Proxify logs in ${d}clr_dir'"
                     else
                         printf '%s\n' "${d}out"
                     fi

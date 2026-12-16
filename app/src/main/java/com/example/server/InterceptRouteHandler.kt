@@ -503,13 +503,23 @@ object InterceptRouteHandler {
                     ResponseInterceptorManager.trafficHistory.value.firstOrNull()
                 } else {
                     ResponseInterceptorManager.getTrafficById(id)
-                } ?: return RouteReply(
-                    404,
-                    "application/json; charset=utf-8",
-                    """{"status":"error","message":"Traffic record not found: $id"}""",
-                    "Traffic not found",
-                    false
-                )
+                } ?: return if (queryParams["format"] == "text") {
+                    RouteReply(
+                        404,
+                        "text/plain; charset=utf-8",
+                        "[!] Traffic record not found: ${id.ifBlank { "(latest)" }}\n[i] It may have been evicted by newer requests or a browser/service restart.\n[i] Run 'tbrowser traffic list' to inspect currently retained IDs.",
+                        "Traffic not found",
+                        false
+                    )
+                } else {
+                    RouteReply(
+                        404,
+                        "application/json; charset=utf-8",
+                        """{"status":"error","message":"Traffic record not found: $id"}""",
+                        "Traffic not found",
+                        false
+                    )
+                }
 
                 if (queryParams["format"] == "text") {
                     val text = buildString {
