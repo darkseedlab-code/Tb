@@ -1,0 +1,6 @@
+{
+  "name": "Termux Browser",
+  "description": "Scriptable web browser automated directly from Termux via local REST API, CLI commands, and scripts.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

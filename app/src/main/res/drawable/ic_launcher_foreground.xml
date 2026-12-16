@@ -1,0 +1,75 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+
+    <!-- Browser Main Card Frame -->
+    <path
+        android:fillColor="#1E293B"
+        android:strokeColor="#38BDF8"
+        android:strokeWidth="1.5"
+        android:pathData="M27,27 h54 c3.3,0 6,2.7 6,6 v42 c0,3.3 -2.7,6 -6,6 h-54 c-3.3,0 -6,-2.7 -6,-6 v-42 c0,-3.3 2.7,-6 6,-6 z" />
+
+    <!-- Browser Top Bar -->
+    <path
+        android:fillColor="#0F172A"
+        android:pathData="M27,27 h54 c3.3,0 6,2.7 6,6 v8 h-66 v-8 c0,-3.3 2.7,-6 6,-6 z" />
+
+    <!-- Window Dots -->
+    <path
+        android:fillColor="#EF4444"
+        android:pathData="M32,34 a2,2 0 1,0 0.001,0" />
+    <path
+        android:fillColor="#F59E0B"
+        android:pathData="M38,34 a2,2 0 1,0 0.001,0" />
+    <path
+        android:fillColor="#10B981"
+        android:pathData="M44,34 a2,2 0 1,0 0.001,0" />
+
+    <!-- Mini Address Bar -->
+    <path
+        android:fillColor="#1E293B"
+        android:pathData="M50,31.5 h31 c1.5,0 2.5,1 2.5,2.5 c0,1.5 -1,2.5 -2.5,2.5 h-31 c-1.5,0 -2.5,-1 -2.5,-2.5 c0,-1.5 1,-2.5 2.5,-2.5 z" />
+
+    <!-- Terminal Command Prompt Inside Browser (>_) -->
+    <!-- Emerald prompt '>' -->
+    <path
+        android:fillColor="#00000000"
+        android:strokeColor="#10B981"
+        android:strokeWidth="3.2"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:pathData="M32,49 L41,56 L32,63" />
+
+    <!-- Terminal cursor '_' -->
+    <path
+        android:fillColor="#00000000"
+        android:strokeColor="#10B981"
+        android:strokeWidth="3.2"
+        android:strokeLineCap="round"
+        android:pathData="M45,63 L57,63" />
+
+    <!-- Globe / Web automation badge in bottom-right of viewport -->
+    <path
+        android:fillColor="#00000000"
+        android:strokeColor="#38BDF8"
+        android:strokeWidth="2"
+        android:pathData="M68,56 a10,10 0 1,0 0.001,0" />
+    <path
+        android:fillColor="#00000000"
+        android:strokeColor="#38BDF8"
+        android:strokeWidth="1.5"
+        android:pathData="M58,56 h20" />
+    <path
+        android:fillColor="#00000000"
+        android:strokeColor="#38BDF8"
+        android:strokeWidth="1.5"
+        android:pathData="M68,46 c2.5,2.7 4,6.2 4,10 c0,3.8 -1.5,7.3 -4,10 c-2.5,-2.7 -4,-6.2 -4,-10 c0,-3.8 1.5,-7.3 4,-10 z" />
+
+    <!-- Connected lightning bolt signal -->
+    <path
+        android:fillColor="#FBBF24"
+        android:pathData="M66,41 L61,50 L67,50 L63,60 L73,48 L67,48 Z" />
+</vector>
