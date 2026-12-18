@@ -48,7 +48,7 @@ jobs:
       - name: Install System Build Deps
         run: |
           sudo apt-get update
-          sudo apt-get install -y build-essential pkg-config libssl-dev libudev-dev libclang-dev protobuf-compiler jq
+          sudo apt-get install -y build-essential pkg-config libssl-dev libudev-dev libclang-dev protobuf-compiler jq openssh-sftp-server rsync
 
       - name: Install GUI (XFCE + TigerVNC)
         run: |
@@ -116,7 +116,7 @@ jobs:
           PROF
           sudo chmod 644 /etc/profile.d/zz-web3-tools.sh
 
-      - name: Setup Password & SSH Server
+      - name: Setup Password & SSH Server (root full-access SFTP)
         run: |
           echo "root:$SSH_PASS" | sudo chpasswd
           echo "runner:$SSH_PASS" | sudo chpasswd
@@ -128,6 +128,10 @@ jobs:
           PasswordAuthentication yes
           KbdInteractiveAuthentication yes
           UsePAM yes
+          AllowTcpForwarding yes
+          ClientAliveInterval 30
+          ClientAliveCountMax 6
+          Subsystem sftp internal-sftp
           SSHD
           sudo mkdir -p /run/sshd && sudo chmod 755 /run/sshd
           sudo sshd -t
@@ -159,6 +163,17 @@ jobs:
           echo "SSH (root): ssh -p $SSH_PORT root@$TS_IP"
           echo "SSH (runner): ssh -p $SSH_PORT runner@$TS_IP"
           echo "VNC (GUI): $TS_IP:$VNC_PORT | password: SSH password ke pehle 8 characters"
+          echo ""
+          echo "===== TERMUX FILE ACCESS (root / full access) ====="
+          echo "Termux setup (1 baar): pkg install openssh rsync sshpass"
+          echo "SFTP shell    : sftp -P $SSH_PORT root@$TS_IP"
+          echo "Download file : scp -P $SSH_PORT root@$TS_IP:/path/file ~/"
+          echo "Download dir  : scp -r -P $SSH_PORT root@$TS_IP:/path/dir ~/"
+          echo "Upload file   : scp -P $SSH_PORT ./file root@$TS_IP:/path/"
+          echo "Upload dir    : scp -r -P $SSH_PORT ./dir root@$TS_IP:/path/"
+          echo "Rsync sync    : rsync -avz --progress -e 'ssh -p $SSH_PORT' root@$TS_IP:/ ~/vps-root/  (pura / ke liye careful)"
+          echo "Remote cmd    : ssh -p $SSH_PORT root@$TS_IP 'ls -la /'"
+          echo "No-prompt     : sshpass -p 'PASSWORD' scp -P $SSH_PORT root@$TS_IP:/etc/hosts ~/"
 
       - name: Auto-Rerun Trigger in 5 Hours
         env:
