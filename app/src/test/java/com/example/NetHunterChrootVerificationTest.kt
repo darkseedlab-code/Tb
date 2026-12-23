@@ -270,7 +270,7 @@ class NetHunterChrootVerificationTest {
             // 1. Run help inside simulated Kali NetHunter Chroot (PREFIX unset!)
             val (helpCode, helpOut) = runCli(true, "help")
             assertEquals(0, helpCode)
-            assertTrue(helpOut.contains("v6.9.0"))
+            assertTrue(helpOut.contains("v7.0.0"))
             assertTrue(helpOut.contains("Kali NetHunter Chroot Ultra Suite"))
             assertTrue(helpOut.contains("nh-enter"))
             assertTrue(helpOut.contains("update-config"))
@@ -429,7 +429,7 @@ class NetHunterChrootVerificationTest {
             // 5. `update --cli-only` updates CLI script cleanly from stub `/cli.sh`
             val (cUpd, oUpd) = runOta(emptyMap(), "update", "--cli-only")
             assertEquals("update --cli-only failed:\n$oUpd", 0, cUpd)
-            assertTrue("Expected updated version v6.9.0 in output:\n$oUpd", oUpd.contains("v6.9.0"))
+            assertTrue("Expected updated version v7.0.0 in output:\n$oUpd", oUpd.contains("v7.0.0"))
             assertTrue("Expected /cli.sh to be fetched", captured.any { it.second == "/cli.sh" })
 
             // 6. Test logged-in Termux `gh` CLI native zero-token flow!
@@ -628,7 +628,7 @@ exit 1
     fun regressionFixes_v69_zshGlobFree_mountedChrootPriority_reactPicker_trafficHistory_caConfig() = runBlocking {
         // 1. Generated CLI script must NOT contain unquoted /data/local/nhsystem/* globs (prevents zsh nomatch)
         val cliScript = TermuxCliScriptGenerator.generateTermuxBashCliScript(8765)
-        assertEquals("6.9.0", TermuxCliScriptGenerator.CLI_VERSION)
+        assertEquals("7.0.0", TermuxCliScriptGenerator.CLI_VERSION)
         assertFalse("Unquoted /data/local/nhsystem/* glob must not appear in CLI script", cliScript.contains("/data/local/nhsystem/*"))
         assertTrue("CLI should prefer kali-chroot check when /data/data/com.termux/files/usr/bin is absent", cliScript.contains("[ ! -d \"/data/data/com.termux/files/usr/bin\" ]"))
         assertTrue("CLI grep on logs must include -a binary-safe flag", cliScript.contains("grep -a --line-buffered -iF") && cliScript.contains("grep -rnIFa"))

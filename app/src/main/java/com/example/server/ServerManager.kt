@@ -42,6 +42,7 @@ object ServerManager : BrowserController {
     fun start(context: Context, port: Int = 8765) {
         val app = context.applicationContext
         appContext = app
+        com.example.util.GroqAgentManager.init(app.cacheDir)
 
         if (headlessEngine == null) {
             headlessEngine = HeadlessWebEngine(app)

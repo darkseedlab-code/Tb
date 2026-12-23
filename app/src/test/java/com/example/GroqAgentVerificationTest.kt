@@ -1,0 +1,361 @@
+package com.example
+
+import com.example.server.AgentRouteHandler
+import com.example.server.TermuxCliScriptGenerator
+import com.example.server.TermuxHttpServer
+import com.example.util.GroqAgentManager
+import kotlinx.coroutines.runBlocking
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import java.io.BufferedInputStream
+import java.io.ByteArrayOutputStream
+import java.io.File
+import java.net.ServerSocket
+import java.net.Socket
+import java.nio.file.Files
+import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+import kotlin.concurrent.thread
+
+/**
+ * Pure-JVM & Live Bash/Python3 E2E verification suite for the v7.0.0 Groq AI Browser Agent
+ * (`tbrowser -a "<prompt>"`) with persistent /tmp memory and safe allowlist execution.
+ */
+class GroqAgentVerificationTest {
+
+    @Test
+    fun groqAgentManager_validatorsMaskingAndSessionSanitization_workSafely() {
+        // Allowed safe tbrowser commands
+        assertTrue(GroqAgentManager.validateTbrowserCommand("open https://example.com").allowed)
+        assertTrue(GroqAgentManager.validateTbrowserCommand("tbrowser headers").allowed)
+        assertTrue(GroqAgentManager.validateTbrowserCommand("links --json").allowed)
+        assertTrue(GroqAgentManager.validateTbrowserCommand("proxify status").allowed)
+        assertTrue(GroqAgentManager.validateTbrowserCommand("traffic list").allowed)
+
+        // Blocked dangerous / chained / recursive commands
+        assertFalse(GroqAgentManager.validateTbrowserCommand("open https://example.com; rm -rf /").allowed)
+        assertFalse(GroqAgentManager.validateTbrowserCommand("headers | cat /etc/passwd").allowed)
+        assertFalse(GroqAgentManager.validateTbrowserCommand("eval `id`").allowed)
+        assertFalse(GroqAgentManager.validateTbrowserCommand("open $(whoami)").allowed)
+        assertFalse(GroqAgentManager.validateTbrowserCommand("root-exec id").allowed)
+        assertFalse(GroqAgentManager.validateTbrowserCommand("nh-exec whoami").allowed)
+        assertFalse(GroqAgentManager.validateTbrowserCommand("proxify clear").allowed)
+        assertFalse(GroqAgentManager.validateTbrowserCommand("session del prod").allowed)
+        assertFalse(GroqAgentManager.validateTbrowserCommand("-a \"loop\"").allowed)
+        assertFalse(GroqAgentManager.validateTbrowserCommand("agent key leak").allowed)
+
+        // Session sanitization blocks path traversal
+        assertEquals(".._.._etc", GroqAgentManager.sanitizeSession("../../etc"))
+        assertEquals("default", GroqAgentManager.sanitizeSession("   "))
+        assertEquals("proj-1.test", GroqAgentManager.sanitizeSession("proj-1.test"))
+
+        // Key masking never reveals secret
+        assertEquals("(not set)", GroqAgentManager.maskKey(""))
+        assertEquals("(not set)", GroqAgentManager.maskKey("MY_GROQ_API_KEY"))
+        assertEquals("gsk_12********", GroqAgentManager.maskKey("gsk_1234567890abcdef"))
+        assertEquals("****", GroqAgentManager.maskKey("short"))
+    }
+
+    @Test
+    fun agentRouteHandler_persistsHistoryAcrossTurnsAndCompactsCleanly() = runBlocking {
+        val tempDir = Files.createTempDirectory("tbrowser_agent_kt_").toFile()
+        val capturedGroqBodies = CopyOnWriteArrayList<String>()
+        val serverSocket = ServerSocket(0)
+        val port = serverSocket.localPort
+        val running = AtomicBoolean(true)
+
+        val mockGroq = thread(isDaemon = true) {
+            while (running.get() && !serverSocket.isClosed) {
+                try {
+                    val client = serverSocket.accept()
+                    handleMockGroqKotlin(client, capturedGroqBodies)
+                } catch (_: Exception) {
+                    if (!running.get() || serverSocket.isClosed) break
+                }
+            }
+        }
+
+        val origBase = GroqAgentManager.apiBaseUrl
+        try {
+            GroqAgentManager.init(tempDir)
+            GroqAgentManager.apiBaseUrl = "http://127.0.0.1:$port/openai/v1"
+
+            // Routes registered in TermuxHttpServer
+            listOf("/agent/status", "/agent/chat", "/agent/history", "/agent/sessions", "/agent/clear", "/agent/command")
+                .forEach { assertTrue("Route missing: $it", TermuxHttpServer.isRouteSupported(it)) }
+
+            // /agent/command blocks dangerous command
+            val rBlk = AgentRouteHandler.handle("/agent/command", mapOf("cmd" to "root-exec id"), null)
+            assertEquals(403, rBlk.statusCode)
+            assertTrue(rBlk.body.contains("\"allowed\": false") || rBlk.body.contains("\"allowed\":false"))
+
+            // Turn 1 via /agent/chat
+            val r1 = AgentRouteHandler.handle(
+                "/agent/chat",
+                emptyMap(),
+                """{"prompt":"check example.com headers","session":"hunt1"}""",
+                headerApiKey = "gsk_demo_secret_key_999"
+            )
+            assertEquals("Turn 1 failed: ${r1.body}", 200, r1.statusCode)
+            assertTrue(r1.body.contains("Checked headers"))
+            assertTrue(GroqAgentManager.getHistoryFile("hunt1").exists())
+            assertTrue(GroqAgentManager.getPromptLogFile("hunt1").exists())
+
+            // Turn 2 must carry Turn 1 history inside Groq request payload!
+            val r2 = AgentRouteHandler.handle(
+                "/agent/chat",
+                emptyMap(),
+                """{"prompt":"ab forms check karo","session":"hunt1"}""",
+                headerApiKey = "gsk_demo_secret_key_999"
+            )
+            assertEquals("Turn 2 failed: ${r2.body}", 200, r2.statusCode)
+            assertEquals(2, capturedGroqBodies.size)
+            assertTrue("Turn 2 should include Turn 1 prompt from tmp history:\n${capturedGroqBodies[1]}",
+                capturedGroqBodies[1].contains("check example.com headers"))
+
+            // /agent/status masks key & shows 4 messages
+            val rStat = AgentRouteHandler.handle("/agent/status", mapOf("session" to "hunt1"), null, headerApiKey = "gsk_demo_secret_key_999")
+            assertEquals(200, rStat.statusCode)
+            assertTrue(rStat.body.contains("gsk_de********"))
+            assertFalse(rStat.body.contains("secret_key_999"))
+            assertTrue(rStat.body.contains("\"messageCount\": 4") || rStat.body.contains("\"messageCount\":4"))
+
+            // /agent/sessions & /agent/clear
+            val rSess = AgentRouteHandler.handle("/agent/sessions", emptyMap(), null)
+            assertTrue(rSess.body.contains("hunt1"))
+            val rClr = AgentRouteHandler.handle("/agent/clear", mapOf("session" to "hunt1"), null)
+            assertEquals(200, rClr.statusCode)
+            assertFalse(GroqAgentManager.getHistoryFile("hunt1").exists())
+        } finally {
+            running.set(false)
+            GroqAgentManager.apiBaseUrl = origBase
+            try { serverSocket.close() } catch (_: Exception) {}
+            try { mockGroq.join(1000) } catch (_: Exception) {}
+            tempDir.deleteRecursively()
+        }
+        Unit
+    }
+
+    @Test
+    fun cliAgentFlag_runsMultiStepToolLoop_persistsTmpMemory_andBlocksUnsafeCommands() {
+        val tempDir = Files.createTempDirectory("tbrowser_agent_cli_").toFile()
+        val tmpHistDir = File(tempDir, "tmp_mem").apply { mkdirs() }
+        val confFile = File(tempDir, "agent.env")
+
+        val tbrowserHits = CopyOnWriteArrayList<String>()
+        val groqPayloads = CopyOnWriteArrayList<String>()
+        val groqStep = AtomicInteger(0)
+
+        val tbSocket = ServerSocket(0)
+        val tbPort = tbSocket.localPort
+        val groqSocket = ServerSocket(0)
+        val groqPort = groqSocket.localPort
+        val running = AtomicBoolean(true)
+
+        val tbThread = thread(isDaemon = true) {
+            while (running.get() && !tbSocket.isClosed) {
+                try {
+                    val client = tbSocket.accept()
+                    handleMockTbrowser(client, tbrowserHits)
+                } catch (_: Exception) {
+                    if (!running.get() || tbSocket.isClosed) break
+                }
+            }
+        }
+        val groqThread = thread(isDaemon = true) {
+            while (running.get() && !groqSocket.isClosed) {
+                try {
+                    val client = groqSocket.accept()
+                    handleMockGroqToolLoop(client, groqPayloads, groqStep)
+                } catch (_: Exception) {
+                    if (!running.get() || groqSocket.isClosed) break
+                }
+            }
+        }
+
+        try {
+            val cliFile = File(tempDir, "tbrowser").apply {
+                writeText(TermuxCliScriptGenerator.generateTermuxBashCliScript(tbPort))
+                setExecutable(true)
+            }
+
+            // 1. bash -n syntax check
+            val syn = ProcessBuilder("bash", "-n", cliFile.absolutePath).redirectErrorStream(true).start()
+            val synOut = syn.inputStream.bufferedReader().readText()
+            assertTrue("bash -n timeout", syn.waitFor(10, TimeUnit.SECONDS))
+            assertEquals("CLI bash syntax error:\n$synOut", 0, syn.exitValue())
+
+            fun runCli(vararg args: String): Pair<Int, String> {
+                val pb = ProcessBuilder(listOf("bash", cliFile.absolutePath) + args)
+                    .directory(tempDir)
+                    .redirectErrorStream(true)
+                pb.environment()["TBROWSER_PORT"] = tbPort.toString()
+                pb.environment()["TBROWSER_HOST"] = "127.0.0.1"
+                pb.environment()["TBROWSER_AGENT_CONF"] = confFile.absolutePath
+                pb.environment()["TBROWSER_AGENT_TMP"] = tmpHistDir.absolutePath
+                pb.environment()["GROQ_API_BASE"] = "http://127.0.0.1:$groqPort/openai/v1"
+                pb.environment().remove("GROQ_API_KEY")
+                val proc = pb.start()
+                proc.outputStream.close()
+                val out = proc.inputStream.bufferedReader().readText()
+                assertTrue("Timed out: ${args.joinToString(" ")}", proc.waitFor(20, TimeUnit.SECONDS))
+                return proc.exitValue() to out
+            }
+
+            // 2. Help lists v7.0 Groq AI agent flag -a
+            val (cHelp, oHelp) = runCli("help")
+            assertEquals(0, cHelp)
+            assertTrue(oHelp.contains("Groq AI Browser Agent"))
+            assertTrue(oHelp.contains("-a \"<prompt>\""))
+
+            // 3. Save Groq key & verify masking
+            val (cKey, oKey) = runCli("agent", "key", "gsk_test_secret_12345")
+            assertEquals("agent key failed:\n$oKey", 0, cKey)
+            assertTrue(confFile.exists())
+            assertTrue(oKey.contains("gsk_te********"))
+            assertFalse(oKey.contains("secret_12345"))
+
+            val (cStat, oStat) = runCli("agent", "status")
+            assertEquals(0, cStat)
+            assertTrue(oStat.contains("gsk_te********"))
+            assertFalse(oStat.contains("secret_12345"))
+
+            // 4. Turn 1: agent invokes allowed command (`open https://example.com`) + blocked command (`root-exec id`)
+            val (c1, o1) = runCli("-a", "open example.com and check status", "--yes")
+            assertEquals("Turn 1 failed:\n$o1", 0, c1)
+            assertTrue("Expected tool execution output:\n$o1", o1.contains("Proposed: tbrowser open https://example.com"))
+            assertTrue("Expected unsafe command blocked:\n$o1", o1.contains("Blocked:"))
+            assertTrue("Expected final summary:\n$o1", o1.contains("Turn 1 complete"))
+            assertTrue("Expected mock tbrowser /open hit, got $tbrowserHits", tbrowserHits.contains("/open"))
+
+            val histFile = File(tmpHistDir, "tbrowser_agent_history_default.json")
+            assertTrue("History JSON must be saved in tmp dir", histFile.exists())
+
+            // 5. Turn 2 (separate CLI process!): must load Turn 1 memory from tmp & send it to Groq!
+            val (c2, o2) = runCli("-a", "ab links check karo", "--yes")
+            assertEquals("Turn 2 failed:\n$o2", 0, c2)
+            assertTrue("Expected memory count >= 2 msgs:\n$o2", o2.contains("memory=2 msgs"))
+            assertTrue("Expected Turn 2 completion:\n$o2", o2.contains("Remembered Turn 1"))
+
+            val turn2Payload = groqPayloads.last()
+            assertTrue("Turn 2 Groq payload MUST contain Turn 1 prompt from tmp:\n$turn2Payload",
+                turn2Payload.contains("open example.com and check status"))
+            assertTrue("Turn 2 Groq payload MUST contain Turn 1 assistant summary:\n$turn2Payload",
+                turn2Payload.contains("Turn 1 complete"))
+
+            // 6. History, sessions, doctor & clear
+            val (cHist, oHist) = runCli("agent", "history", "10")
+            assertEquals(0, cHist)
+            assertTrue(oHist.contains("open example.com and check status") && oHist.contains("ab links check karo"))
+
+            val (cSess, oSess) = runCli("agent", "sessions")
+            assertEquals(0, cSess)
+            assertTrue(oSess.contains("default"))
+
+            val (cDoc, oDoc) = runCli("agent", "doctor")
+            assertEquals(0, cDoc)
+            assertTrue(oDoc.contains("Reachable"))
+
+            val (cClr, oClr) = runCli("agent", "clear", "default")
+            assertEquals(0, cClr)
+            assertTrue(oClr.contains("Cleared"))
+            assertFalse(histFile.exists())
+        } finally {
+            running.set(false)
+            try { tbSocket.close() } catch (_: Exception) {}
+            try { groqSocket.close() } catch (_: Exception) {}
+            try { tbThread.join(1000) } catch (_: Exception) {}
+            try { groqThread.join(1000) } catch (_: Exception) {}
+            tempDir.deleteRecursively()
+        }
+    }
+
+    private fun readHttp(socket: Socket): Pair<String, String> {
+        socket.soTimeout = 5000
+        val input = BufferedInputStream(socket.getInputStream())
+        fun readLine(): String? {
+            val buf = ByteArrayOutputStream()
+            var b = input.read()
+            if (b == -1) return null
+            while (b != -1) {
+                if (b == '\n'.code) break
+                if (b != '\r'.code) buf.write(b)
+                b = input.read()
+            }
+            return buf.toString("UTF-8")
+        }
+        val reqLine = readLine() ?: return "" to ""
+        val path = reqLine.split(" ").getOrNull(1)?.substringBefore('?') ?: "/"
+        var contentLen = 0
+        while (true) {
+            val h = readLine() ?: break
+            if (h.isEmpty()) break
+            if (h.lowercase().startsWith("content-length:")) {
+                contentLen = h.substring(15).trim().toIntOrNull() ?: 0
+            }
+        }
+        val body = if (contentLen > 0) {
+            val arr = ByteArray(contentLen)
+            var read = 0
+            while (read < contentLen) {
+                val c = input.read(arr, read, contentLen - read)
+                if (c == -1) break
+                read += c
+            }
+            String(arr, 0, read, Charsets.UTF_8)
+        } else ""
+        return path to body
+    }
+
+    private fun sendJson(socket: Socket, body: String) {
+        val bytes = body.toByteArray(Charsets.UTF_8)
+        val out = socket.getOutputStream()
+        out.write("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${bytes.size}\r\nConnection: close\r\n\r\n".toByteArray())
+        out.write(bytes)
+        out.flush()
+    }
+
+    private fun handleMockTbrowser(socket: Socket, hits: CopyOnWriteArrayList<String>) {
+        try {
+            val (path, _) = readHttp(socket)
+            hits.add(path)
+            sendJson(socket, """{"status":"ok","path":"$path","title":"Example Domain"}""")
+        } catch (_: Exception) {
+        } finally {
+            try { socket.close() } catch (_: Exception) {}
+        }
+    }
+
+    private fun handleMockGroqKotlin(socket: Socket, captured: CopyOnWriteArrayList<String>) {
+        try {
+            val (_, body) = readHttp(socket)
+            captured.add(body)
+            val reply = """{"choices":[{"message":{"role":"assistant","content":"Checked headers successfully."}}]}"""
+            sendJson(socket, reply)
+        } catch (_: Exception) {
+        } finally {
+            try { socket.close() } catch (_: Exception) {}
+        }
+    }
+
+    private fun handleMockGroqToolLoop(socket: Socket, captured: CopyOnWriteArrayList<String>, step: AtomicInteger) {
+        try {
+            val (_, body) = readHttp(socket)
+            captured.add(body)
+            val n = step.incrementAndGet()
+            val reply = when (n) {
+                1 -> """{"choices":[{"message":{"role":"assistant","tool_calls":[{"id":"tc_open","type":"function","function":{"name":"run_tbrowser","arguments":"{\"command\":\"open https://example.com\",\"reason\":\"Open target page\"}"}},{"id":"tc_bad","type":"function","function":{"name":"run_tbrowser","arguments":"{\"command\":\"root-exec id\",\"reason\":\"Should be blocked\"}"}}]}}]}"""
+                2 -> """{"choices":[{"message":{"role":"assistant","content":"Turn 1 complete: opened example.com and blocked unsafe command."}}]}"""
+                else -> """{"choices":[{"message":{"role":"assistant","content":"Remembered Turn 1 and ready for links check."}}]}"""
+            }
+            sendJson(socket, reply)
+        } catch (_: Exception) {
+        } finally {
+            try { socket.close() } catch (_: Exception) {}
+        }
+    }
+}

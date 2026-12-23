@@ -6,7 +6,7 @@ package com.example.server
  */
 object TermuxCliScriptGenerator {
 
-    const val CLI_VERSION = "6.9.0"
+    const val CLI_VERSION = "7.0.0"
 
     fun generateTermuxBashCliScript(port: Int): String {
         val d = "$"
@@ -309,7 +309,7 @@ usage() {
     echo "[9] Headless Background Mode (Bina app UI open kiye):"
     echo "  headless <open|scroll|click|type|eval|async-eval|text|source|dom|element|elements|"
     echo "            cookies|screenshot|fast|bypass|structure|explore|fs|save|status|start|stop>"
-${TermuxCliUltraCommands.generateUltraUsageBlock()}    echo "============================================================"
+${TermuxCliUltraCommands.generateUltraUsageBlock()}${TermuxCliAgentCommands.generateAgentUsageBlock()}    echo "============================================================"
 }
 
 cmd="${d}1"
@@ -2341,7 +2341,7 @@ TBCONF
         fi
         echo ""
         ;;
-${TermuxCliUltraCommands.generateUltraCaseBlock()}    *)
+${TermuxCliUltraCommands.generateUltraCaseBlock()}${TermuxCliAgentCommands.generateAgentCaseBlock()}    *)
         echo "[!] Unknown command: '${d}cmd'. Run 'tbrowser commands' or 'tbrowser update'."
         usage
         exit 1
