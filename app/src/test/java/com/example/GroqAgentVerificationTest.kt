@@ -222,7 +222,9 @@ class GroqAgentVerificationTest {
                 pb.environment()["TBROWSER_AGENT_CONF"] = confFile.absolutePath
                 pb.environment()["TBROWSER_AGENT_TMP"] = tmpHistDir.absolutePath
                 pb.environment()["GROQ_API_BASE"] = "http://127.0.0.1:$groqPort/openai/v1"
+                pb.environment()["GEMINI_API_BASE"] = "http://127.0.0.1:$groqPort/openai/v1"
                 pb.environment().remove("GROQ_API_KEY")
+                pb.environment().remove("GEMINI_API_KEY")
                 val proc = pb.start()
                 proc.outputStream.close()
                 val out = proc.inputStream.bufferedReader().readText()
@@ -230,23 +232,35 @@ class GroqAgentVerificationTest {
                 return proc.exitValue() to out
             }
 
-            // 2. Help lists v7.0 Groq AI agent flag -a
+            // 2. Help lists v7.0 Groq + Gemini AI agent flag -a
             val (cHelp, oHelp) = runCli("help")
             assertEquals(0, cHelp)
-            assertTrue(oHelp.contains("Groq AI Browser Agent"))
+            assertTrue(oHelp.contains("Groq + Gemini AI Browser Agent"))
+            assertTrue(oHelp.contains("gemini-key"))
             assertTrue(oHelp.contains("-a \"<prompt>\""))
 
-            // 3. Save Groq key & verify masking
+            // 3. Save Groq & Gemini keys, switch provider, & verify masking
             val (cKey, oKey) = runCli("agent", "key", "gsk_test_secret_12345")
             assertEquals("agent key failed:\n$oKey", 0, cKey)
             assertTrue(confFile.exists())
             assertTrue(oKey.contains("gsk_te********"))
             assertFalse(oKey.contains("secret_12345"))
 
+            val (cGKey, oGKey) = runCli("agent", "gemini-key", "AIzaSyTestSecret987654")
+            assertEquals("agent gemini-key failed:\n$oGKey", 0, cGKey)
+            assertTrue(oGKey.contains("AIzaSy********"))
+            assertFalse(oGKey.contains("Secret987654"))
+
+            val (cProvBack, oProvBack) = runCli("agent", "provider", "groq")
+            assertEquals("agent provider groq failed:\n$oProvBack", 0, cProvBack)
+            assertTrue(oProvBack.contains("groq"))
+
             val (cStat, oStat) = runCli("agent", "status")
             assertEquals(0, cStat)
             assertTrue(oStat.contains("gsk_te********"))
+            assertTrue(oStat.contains("AIzaSy********"))
             assertFalse(oStat.contains("secret_12345"))
+            assertFalse(oStat.contains("Secret987654"))
 
             // 4. Turn 1: agent invokes allowed normal cmd, quoted JS cmd, privileged cmd (skipped w/o --yes-all), & blocked brick cmd
             val (c1, o1) = runCli("-a", "open example.com and check status", "--yes")
@@ -254,6 +268,7 @@ class GroqAgentVerificationTest {
             val toolMatch = Regex("""tools=(\d+)""").find(o1)
             val toolCount = toolMatch?.groupValues?.get(1)?.toIntOrNull() ?: 0
             assertTrue("Expected CLI to load > 180 real tbrowser tools, got:\n$o1", toolCount > 180)
+            assertTrue("Expected 429 auto-retry log:\n$o1", o1.contains("429 rate limit"))
             assertTrue("Expected tool execution output:\n$o1", o1.contains("Proposed: tbrowser open https://example.com"))
             assertTrue("Expected quoted JS eval execution:\n$o1", o1.contains("Proposed: tbrowser eval \"1 && 2\""))
             assertTrue("Expected privileged command skipped under --yes:\n$o1", o1.contains("[PRIVILEGED] Proposed: tbrowser root-exec id") && o1.contains("--yes-all"))
@@ -277,7 +292,13 @@ class GroqAgentVerificationTest {
             assertTrue("Turn 2 Groq payload MUST contain Turn 1 assistant summary:\n$turn2Payload",
                 turn2Payload.contains("Turn 1 complete"))
 
-            // 6. History, sessions, doctor & clear
+            // 6b. Run with explicit --gemini flag reusing same tmp session memory!
+            val (cGem, oGem) = runCli("-a", "gemini follow-up check", "--gemini", "--yes")
+            assertEquals("Gemini CLI turn failed:\n$oGem", 0, cGem)
+            assertTrue("Expected provider=gemini:\n$oGem", oGem.contains("provider=gemini"))
+            assertTrue("Expected remembered Turn 2 memory:\n$oGem", oGem.contains("memory=4 msgs"))
+
+            // 7. History, sessions, doctor & clear
             val (cHist, oHist) = runCli("agent", "history", "10")
             assertEquals(0, cHist)
             assertTrue(oHist.contains("open example.com and check status") && oHist.contains("ab links check karo"))
@@ -302,6 +323,134 @@ class GroqAgentVerificationTest {
             try { groqThread.join(1000) } catch (_: Exception) {}
             tempDir.deleteRecursively()
         }
+    }
+
+    @Test
+    fun groqAgentManager_autoFallsBackOnModelNotFound() = runBlocking {
+        val tempDir = Files.createTempDirectory("tbrowser_agent_fb_").toFile()
+        val serverSocket = ServerSocket(0)
+        val port = serverSocket.localPort
+        val running = AtomicBoolean(true)
+        val calls = CopyOnWriteArrayList<String>()
+
+        val mock = thread(isDaemon = true) {
+            while (running.get() && !serverSocket.isClosed) {
+                try {
+                    val client = serverSocket.accept()
+                    try {
+                        val (path, body) = readHttp(client)
+                        calls.add("$path:$body")
+                        when {
+                            path.endsWith("/models") -> sendJson(
+                                client,
+                                """{"data":[{"id":"whisper-large-v3"},{"id":"openai/gpt-oss-120b"}]}"""
+                            )
+                            body.contains("missing-model-xyz") -> sendJsonWithStatus(
+                                client,
+                                404,
+                                "Not Found",
+                                """{"error":{"message":"The model `missing-model-xyz` does not exist","code":"model_not_found"}}"""
+                            )
+                            else -> sendJson(
+                                client,
+                                """{"choices":[{"message":{"role":"assistant","content":"Fallback succeeded."}}]}"""
+                            )
+                        }
+                    } finally {
+                        try { client.close() } catch (_: Exception) {}
+                    }
+                } catch (_: Exception) {
+                    if (!running.get() || serverSocket.isClosed) break
+                }
+            }
+        }
+
+        val origBase = GroqAgentManager.apiBaseUrl
+        try {
+            GroqAgentManager.init(tempDir)
+            GroqAgentManager.apiBaseUrl = "http://127.0.0.1:$port/openai/v1"
+            val reply = GroqAgentManager.chatWithHistory(
+                prompt = "hello",
+                session = "fb_test",
+                model = "missing-model-xyz",
+                overrideKey = "gsk_dummy_key_123456"
+            )
+            assertTrue("Expected fallback success, got error=${reply.error}", reply.success)
+            assertEquals("openai/gpt-oss-120b", reply.model)
+            assertEquals("Fallback succeeded.", reply.content)
+            assertTrue("Expected /models lookup", calls.any { it.startsWith("/openai/v1/models:") })
+        } finally {
+            running.set(false)
+            GroqAgentManager.apiBaseUrl = origBase
+            try { serverSocket.close() } catch (_: Exception) {}
+            try { mock.join(1000) } catch (_: Exception) {}
+            tempDir.deleteRecursively()
+        }
+        Unit
+    }
+
+    @Test
+    fun geminiProvider_routesAndStripsModelsPrefixFallback() = runBlocking {
+        assertEquals("gemini", GroqAgentManager.resolveProvider("gemini", "", "gsk_1", "AIza_1"))
+        assertEquals("gemini", GroqAgentManager.resolveProvider(null, "gemini-4-hydrogen", "gsk_1", "AIza_1"))
+        assertEquals("gemini", GroqAgentManager.resolveProvider(null, "", "", "AIza_1"))
+        assertEquals("groq", GroqAgentManager.resolveProvider(null, "", "gsk_1", "AIza_1"))
+
+        val tempDir = Files.createTempDirectory("tbrowser_agent_gem_").toFile()
+        val serverSocket = ServerSocket(0)
+        val port = serverSocket.localPort
+        val running = AtomicBoolean(true)
+        val mock = thread(isDaemon = true) {
+            while (running.get() && !serverSocket.isClosed) {
+                try {
+                    val client = serverSocket.accept()
+                    try {
+                        val (path, body) = readHttp(client)
+                        when {
+                            path.endsWith("/models") -> sendJson(
+                                client,
+                                """{"data":[{"id":"models/gemini-3.5-flash-lite"}]}"""
+                            )
+                            body.contains("gemini-4-hydrogen") -> sendJsonWithStatus(
+                                client,
+                                404,
+                                "Not Found",
+                                """{"error":{"message":"model not found"}}"""
+                            )
+                            else -> sendJson(
+                                client,
+                                """{"choices":[{"message":{"role":"assistant","content":"Gemini fallback ok."}}]}"""
+                            )
+                        }
+                    } finally {
+                        try { client.close() } catch (_: Exception) {}
+                    }
+                } catch (_: Exception) {
+                    if (!running.get() || serverSocket.isClosed) break
+                }
+            }
+        }
+        val origGemBase = GroqAgentManager.geminiApiBaseUrl
+        try {
+            GroqAgentManager.init(tempDir)
+            GroqAgentManager.geminiApiBaseUrl = "http://127.0.0.1:$port/v1beta/openai"
+            val r = AgentRouteHandler.handle(
+                path = "/agent/chat",
+                queryParams = emptyMap(),
+                payload = """{"prompt":"hi gemini","session":"g1","provider":"gemini"}""",
+                headerGeminiKey = "AIzaSyDummyGeminiKey99"
+            )
+            assertEquals("Expected 200 for Gemini /agent/chat: ${r.body}", 200, r.statusCode)
+            assertTrue(r.body.contains("gemini-3.5-flash-lite"))
+            assertTrue(r.body.contains("Gemini fallback ok."))
+        } finally {
+            running.set(false)
+            GroqAgentManager.geminiApiBaseUrl = origGemBase
+            try { serverSocket.close() } catch (_: Exception) {}
+            try { mock.join(1000) } catch (_: Exception) {}
+            tempDir.deleteRecursively()
+        }
+        Unit
     }
 
     private fun readHttp(socket: Socket): Pair<String, String> {
@@ -341,10 +490,12 @@ class GroqAgentVerificationTest {
         return path to body
     }
 
-    private fun sendJson(socket: Socket, body: String) {
+    private fun sendJson(socket: Socket, body: String) = sendJsonWithStatus(socket, 200, "OK", body)
+
+    private fun sendJsonWithStatus(socket: Socket, code: Int, reason: String, body: String) {
         val bytes = body.toByteArray(Charsets.UTF_8)
         val out = socket.getOutputStream()
-        out.write("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${bytes.size}\r\nConnection: close\r\n\r\n".toByteArray())
+        out.write("HTTP/1.1 $code $reason\r\nContent-Type: application/json\r\nContent-Length: ${bytes.size}\r\nConnection: close\r\n\r\n".toByteArray())
         out.write(bytes)
         out.flush()
     }
@@ -377,9 +528,18 @@ class GroqAgentVerificationTest {
             val (_, body) = readHttp(socket)
             captured.add(body)
             val n = step.incrementAndGet()
+            if (n == 2) {
+                sendJsonWithStatus(
+                    socket,
+                    429,
+                    "Too Many Requests",
+                    """{"error":{"message":"Rate limit reached. Please try again in 150ms.","code":"rate_limit_exceeded"}}"""
+                )
+                return
+            }
             val reply = when (n) {
                 1 -> """{"choices":[{"message":{"role":"assistant","tool_calls":[{"id":"tc_open","type":"function","function":{"name":"run_tbrowser","arguments":"{\"command\":\"open https://example.com\",\"reason\":\"Open target page\"}"}},{"id":"tc_eval","type":"function","function":{"name":"run_tbrowser","arguments":"{\"command\":\"eval \\\"1 && 2\\\"\",\"reason\":\"Quoted JS logic\"}"}},{"id":"tc_priv","type":"function","function":{"name":"run_tbrowser","arguments":"{\"command\":\"root-exec id\",\"reason\":\"Privileged check\"}"}},{"id":"tc_bad","type":"function","function":{"name":"run_tbrowser","arguments":"{\"command\":\"root-exec rm -rf /\",\"reason\":\"Should be blocked\"}"}}]}}]}"""
-                2 -> """{"choices":[{"message":{"role":"assistant","content":"Turn 1 complete: opened example.com and blocked unsafe command."}}]}"""
+                3 -> """{"choices":[{"message":{"role":"assistant","content":"Turn 1 complete: opened example.com and blocked unsafe command."}}]}"""
                 else -> """{"choices":[{"message":{"role":"assistant","content":"Remembered Turn 1 and ready for links check."}}]}"""
             }
             sendJson(socket, reply)

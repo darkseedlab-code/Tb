@@ -150,6 +150,8 @@ class TermuxHttpServer(
 
             var contentLength = 0
             var groqApiKeyHeader: String? = null
+            var geminiApiKeyHeader: String? = null
+            var agentProviderHeader: String? = null
             var headerLine: String?
             while (readHeaderLine(input).also { headerLine = it } != null) {
                 if (headerLine.isNullOrEmpty()) break
@@ -158,6 +160,10 @@ class TermuxHttpServer(
                     contentLength = headerLine!!.substring(15).trim().toIntOrNull() ?: 0
                 } else if (lower.startsWith("x-groq-api-key:")) {
                     groqApiKeyHeader = headerLine!!.substring(15).trim()
+                } else if (lower.startsWith("x-gemini-api-key:")) {
+                    geminiApiKeyHeader = headerLine!!.substring(17).trim()
+                } else if (lower.startsWith("x-agent-provider:")) {
+                    agentProviderHeader = headerLine!!.substring(17).trim()
                 }
             }
 
@@ -1106,7 +1112,9 @@ class TermuxHttpServer(
                         path = path,
                         queryParams = queryParams,
                         payload = payload,
-                        headerApiKey = groqApiKeyHeader
+                        headerApiKey = groqApiKeyHeader,
+                        headerGeminiKey = geminiApiKeyHeader,
+                        headerProvider = agentProviderHeader
                     )
                     sendStringResponse(output, reply.statusCode, reply.contentType, reply.body)
                     responseStatusCode = reply.statusCode
@@ -1404,7 +1412,7 @@ class TermuxHttpServer(
                 put(JSONObject().apply { put("path", "/dns-server/vercel/zip"); put("method", "GET"); put("desc", "Export ready-to-deploy Vercel Live DoH Server project (.zip)") })
                 put(JSONObject().apply { put("path", "/root/status"); put("method", "GET"); put("desc", "Rooted device admin & diagnostics (/root/sysinfo, /netstat, /iptables, /dns-redirect, /hosts, /logcat, /dmesg, /exec)") })
                 put(JSONObject().apply { put("path", "/nh/status"); put("method", "GET"); put("desc", "Kali NetHunter Chroot Ultra Suite (27 endpoints: /nh/boot, /mount, /umount, /install-cli, /dns-sync, /sysinfo, /ps, /ports, /users, /env, /tools, /update, /install, /apt-search, /apt-remove, /apt-clean, /repos, /service, /kex, /ssh, /venv, /share, /sync-cookies, /backup, /set-path, /exec)") })
-                put(JSONObject().apply { put("path", "/agent/chat"); put("method", "POST"); put("desc", "Groq AI Browser Agent with persistent tmp history (/agent/status, /history, /sessions, /clear, /command)") })
+                put(JSONObject().apply { put("path", "/agent/chat"); put("method", "POST"); put("desc", "Groq + Gemini AI Browser Agent with persistent tmp history (/agent/status, /history, /sessions, /clear, /command)") })
                 put(JSONObject().apply { put("path", "/intercept/on"); put("method", "POST"); put("desc", "Live response interceptor, auto-rewrite rules, traffic history & repeater") })
                 put(JSONObject().apply { put("path", "/bughunt"); put("method", "GET"); put("desc", "A-Z Web Recon & Security Cheatsheet") })
                 put(JSONObject().apply { put("path", "/cli.sh"); put("method", "GET"); put("desc", "Termux bash CLI installer (v$CLI_VERSION)") })

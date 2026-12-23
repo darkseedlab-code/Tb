@@ -25,14 +25,16 @@ object TermuxCliScriptGenerator {
         if (mainIdx < 0) return emptySet()
         val mainBlock = script.substring(mainIdx)
         val armRegex = Regex("^    ([a-zA-Z0-9_|?*\".,-]+)\\)")
+        val validTokenRegex = Regex("^([a-z][a-z0-9_.-]*|--?[a-z][a-z0-9_-]*)$")
         val names = linkedSetOf<String>()
         for (line in mainBlock.lines()) {
+            if (line == "esac") break
             val match = armRegex.find(line) ?: continue
             val rawPattern = match.groupValues[1]
             if (rawPattern == "*") continue
             for (token in rawPattern.split("|")) {
                 val clean = token.trim().removeSurrounding("\"").lowercase()
-                if (clean.isNotEmpty() && clean != "*" && clean !in AGENT_META_COMMANDS) {
+                if (clean.isNotEmpty() && clean !in AGENT_META_COMMANDS && validTokenRegex.matches(clean)) {
                     names.add(clean)
                 }
             }

@@ -25,17 +25,40 @@ import java.util.concurrent.TimeUnit
 object GroqAgentManager {
 
     const val DEFAULT_API_BASE = "https://api.groq.com/openai/v1"
-    const val DEFAULT_MODEL = "llama-3.3-70b-versatile"
+    const val DEFAULT_GEMINI_API_BASE = "https://generativelanguage.googleapis.com/v1beta/openai"
+    const val DEFAULT_MODEL = "openai/gpt-oss-120b"
+    const val DEFAULT_GEMINI_MODEL = "gemini-4-hydrogen"
     const val DEFAULT_SESSION = "default"
+    private val MODEL_FALLBACK_PRIORITY = listOf(
+        "openai/gpt-oss-120b",
+        "openai/gpt-oss-20b",
+        "qwen/qwen3.8-27b",
+        "llama-3.3-70b-versatile",
+        "llama-3.1-8b-instant",
+        "meta-llama/llama-4-scout-17b-16e-instruct"
+    )
+    private val GEMINI_FALLBACK_PRIORITY = listOf(
+        "gemini-4-hydrogen",
+        "gemini-3.5-flash-lite",
+        "gemini-3.8-flash"
+    )
+    private val NON_CHAT_MODEL_HINTS = listOf(
+        "whisper", "tts", "playai", "guard", "safeguard", "embed", "rerank", "orpheus",
+        "imagen", "veo", "aqa", "audio", "robotics", "computer-use"
+    )
     const val MAX_HISTORY_MESSAGES = 40
     private const val MAX_SUMMARY_CHARS = 3000
     private const val PLACEHOLDER_KEY = "MY_GROQ_API_KEY"
+    private const val PLACEHOLDER_GEMINI_KEY = "MY_GEMINI_API_KEY"
 
     @Volatile
     private var baseDir: File? = null
 
     @Volatile
     var apiBaseUrl: String = DEFAULT_API_BASE
+
+    @Volatile
+    var geminiApiBaseUrl: String = DEFAULT_GEMINI_API_BASE
 
     private val moshi: Moshi = Moshi.Builder()
         .addLast(KotlinJsonAdapterFactory())
@@ -44,6 +67,7 @@ object GroqAgentManager {
     private val sessionAdapter = moshi.adapter(SessionData::class.java).indent("  ")
     private val chatReqAdapter = moshi.adapter(GroqChatRequest::class.java)
     private val chatRespAdapter = moshi.adapter(GroqChatResponse::class.java)
+    private val modelsRespAdapter = moshi.adapter(GroqModelsResponse::class.java)
     private val toolArgsAdapter = moshi.adapter(ToolCommandArgs::class.java)
     private val statusAdapter = moshi.adapter(StatusPayload::class.java).indent("  ")
     private val historyRespAdapter = moshi.adapter(HistoryPayload::class.java).indent("  ")
@@ -114,11 +138,14 @@ object GroqAgentManager {
     @JsonClass(generateAdapter = false)
     data class StatusPayload(
         val status: String,
+        val provider: String,
         val session: String,
         val model: String,
         val apiBase: String,
         val apiKeyConfigured: Boolean,
         val apiKeyMasked: String,
+        val geminiKeyConfigured: Boolean,
+        val geminiKeyMasked: String,
         val tmpDir: String,
         val historyFile: String,
         val promptLogFile: String,
@@ -227,6 +254,16 @@ object GroqAgentManager {
     )
 
     @JsonClass(generateAdapter = false)
+    data class GroqModelEntry(
+        val id: String = ""
+    )
+
+    @JsonClass(generateAdapter = false)
+    data class GroqModelsResponse(
+        val data: List<GroqModelEntry> = emptyList()
+    )
+
+    @JsonClass(generateAdapter = false)
     data class ToolCommandArgs(
         val command: String = "",
         val reason: String = ""
@@ -247,7 +284,8 @@ object GroqAgentManager {
         val toolCalls: List<Pair<String, String>>,
         val historyFile: String,
         val messageCount: Int,
-        val error: String? = null
+        val error: String? = null,
+        val provider: String = "groq"
     )
 
     fun init(cacheDir: File) {
@@ -283,7 +321,7 @@ object GroqAgentManager {
 
     fun maskKey(key: String?): String {
         val clean = key?.trim().orEmpty()
-        if (clean.isEmpty() || clean == PLACEHOLDER_KEY) return "(not set)"
+        if (clean.isEmpty() || clean == PLACEHOLDER_KEY || clean == PLACEHOLDER_GEMINI_KEY) return "(not set)"
         return if (clean.length <= 8) "****" else "${clean.take(6)}********"
     }
 
@@ -301,6 +339,24 @@ object GroqAgentManager {
         val fromEnv = System.getenv("GROQ_API_KEY")?.trim().orEmpty()
         if (fromEnv.isNotEmpty() && fromEnv != PLACEHOLDER_KEY) return fromEnv
         return ""
+    }
+
+    fun resolveGeminiApiKey(overrideKey: String? = null): String {
+        val direct = overrideKey?.trim().orEmpty()
+        if (direct.isNotEmpty() && direct != PLACEHOLDER_GEMINI_KEY) return direct
+        val fromEnv = System.getenv("GEMINI_API_KEY")?.trim().orEmpty()
+        if (fromEnv.isNotEmpty() && fromEnv != PLACEHOLDER_GEMINI_KEY) return fromEnv
+        return ""
+    }
+
+    fun resolveProvider(requested: String?, model: String?, groqKey: String, geminiKey: String): String {
+        val req = requested?.trim()?.lowercase(Locale.US).orEmpty()
+        if (req == "gemini" || req == "google") return "gemini"
+        if (req == "groq") return "groq"
+        val m = model?.trim()?.lowercase(Locale.US).orEmpty()
+        if (m.startsWith("gemini-")) return "gemini"
+        if (m.isNotEmpty()) return "groq"
+        return if (geminiKey.isNotEmpty() && groqKey.isEmpty()) "gemini" else "groq"
     }
 
     fun getAllAllowedCommands(): Set<String> = TermuxCliScriptGenerator.extractAllTopLevelCommands()
@@ -457,18 +513,31 @@ object GroqAgentManager {
         }
     }
 
-    fun getStatusJson(session: String = DEFAULT_SESSION, overrideKey: String? = null, model: String = DEFAULT_MODEL): String {
+    fun getStatusJson(
+        session: String = DEFAULT_SESSION,
+        overrideKey: String? = null,
+        model: String = "",
+        provider: String? = null,
+        overrideGeminiKey: String? = null
+    ): String {
         val safe = sanitizeSession(session)
         val data = loadSession(safe)
-        val effKey = resolveApiKey(overrideKey)
+        val groqKey = resolveApiKey(overrideKey)
+        val geminiKey = resolveGeminiApiKey(overrideGeminiKey)
+        val effProvider = resolveProvider(provider, model, groqKey, geminiKey)
+        val effBase = if (effProvider == "gemini") geminiApiBaseUrl else apiBaseUrl
+        val effModel = model.ifBlank { if (effProvider == "gemini") DEFAULT_GEMINI_MODEL else DEFAULT_MODEL }
         return statusAdapter.toJson(
             StatusPayload(
                 status = "ok",
+                provider = effProvider,
                 session = safe,
-                model = model.ifBlank { DEFAULT_MODEL },
-                apiBase = apiBaseUrl,
-                apiKeyConfigured = effKey.isNotEmpty(),
-                apiKeyMasked = maskKey(effKey),
+                model = effModel,
+                apiBase = effBase,
+                apiKeyConfigured = groqKey.isNotEmpty(),
+                apiKeyMasked = maskKey(groqKey),
+                geminiKeyConfigured = geminiKey.isNotEmpty(),
+                geminiKeyMasked = maskKey(geminiKey),
                 tmpDir = getStorageDir().absolutePath,
                 historyFile = getHistoryFile(safe).absolutePath,
                 promptLogFile = getPromptLogFile(safe).absolutePath,
@@ -546,14 +615,26 @@ object GroqAgentManager {
     suspend fun chatWithHistory(
         prompt: String,
         session: String = DEFAULT_SESSION,
-        model: String = DEFAULT_MODEL,
+        model: String = "",
         overrideKey: String? = null,
-        resetSession: Boolean = false
+        resetSession: Boolean = false,
+        provider: String? = null,
+        overrideGeminiKey: String? = null
     ): AgentReply = withContext(Dispatchers.IO) {
         val safeSession = sanitizeSession(session)
-        val effModel = model.ifBlank { DEFAULT_MODEL }
-        val apiKey = resolveApiKey(overrideKey)
+        val groqKey = resolveApiKey(overrideKey)
+        val geminiKey = resolveGeminiApiKey(overrideGeminiKey)
+        val effProvider = resolveProvider(provider, model, groqKey, geminiKey)
+        val isGemini = effProvider == "gemini"
+        val effBase = if (isGemini) geminiApiBaseUrl else apiBaseUrl
+        val effModel = model.ifBlank { if (isGemini) DEFAULT_GEMINI_MODEL else DEFAULT_MODEL }
+        val apiKey = if (isGemini) geminiKey else groqKey
         if (apiKey.isEmpty()) {
+            val hint = if (isGemini) {
+                "GEMINI_API_KEY not configured. Set it via 'tbrowser agent gemini-key <AIza...>' or X-Gemini-Api-Key header."
+            } else {
+                "GROQ_API_KEY not configured. Set it via 'tbrowser agent key <gsk_...>' or GROQ_API_KEY env var."
+            }
             return@withContext AgentReply(
                 success = false,
                 session = safeSession,
@@ -562,7 +643,8 @@ object GroqAgentManager {
                 toolCalls = emptyList(),
                 historyFile = getHistoryFile(safeSession).absolutePath,
                 messageCount = loadSession(safeSession).messages.size,
-                error = "GROQ_API_KEY not configured. Set it via 'tbrowser agent key <gsk_...>' or GROQ_API_KEY env var."
+                error = hint,
+                provider = effProvider
             )
         }
 
@@ -597,77 +679,107 @@ object GroqAgentManager {
             )
         )
 
-        val bodyJson = chatReqAdapter.toJson(
-            GroqChatRequest(
-                model = effModel,
-                messages = reqMessages,
-                tools = tools
-            )
-        )
-
-        val req = Request.Builder()
-            .url("${apiBaseUrl.trimEnd('/')}/chat/completions")
-            .addHeader("Authorization", "Bearer $apiKey")
-            .addHeader("Content-Type", "application/json")
-            .post(bodyJson.toRequestBody("application/json; charset=utf-8".toMediaType()))
-            .build()
-
+        val providerLabel = if (isGemini) "Gemini" else "Groq"
         return@withContext try {
-            httpClient.newCall(req).execute().use { resp ->
-                val rawBody = resp.body?.string().orEmpty()
-                if (!resp.isSuccessful) {
-                    return@use AgentReply(
-                        success = false,
-                        session = safeSession,
-                        model = effModel,
-                        content = "",
-                        toolCalls = emptyList(),
-                        historyFile = getHistoryFile(safeSession).absolutePath,
-                        messageCount = sessionData.messages.size,
-                        error = "Groq HTTP ${resp.code}: ${rawBody.take(300)}"
-                    )
-                }
+            val modelsToTry = mutableListOf(effModel)
+            var activeModel = effModel
+            var lastError = ""
+            var rawBody = ""
+            var succeeded = false
 
-                val parsed = chatRespAdapter.fromJson(rawBody)
-                val msg = parsed?.choices?.firstOrNull()?.message
-                val content = msg?.content.orEmpty()
-                val toolCallsOut = mutableListOf<Pair<String, String>>()
-                msg?.toolCalls?.forEach { tc ->
-                    val rawArgs = tc.function?.arguments ?: "{}"
-                    val parsedArgs = try { toolArgsAdapter.fromJson(rawArgs) } catch (_: Exception) { null }
-                    val cmd = parsedArgs?.command.orEmpty()
-                    if (cmd.isNotBlank()) {
-                        toolCallsOut.add(cmd to parsedArgs?.reason.orEmpty())
+            var attempt = 0
+            while (attempt < 2) {
+                activeModel = modelsToTry[attempt]
+                val bodyJson = chatReqAdapter.toJson(
+                    GroqChatRequest(
+                        model = activeModel,
+                        messages = reqMessages,
+                        tools = tools
+                    )
+                )
+                val req = Request.Builder()
+                    .url("${effBase.trimEnd('/')}/chat/completions")
+                    .addHeader("Authorization", "Bearer $apiKey")
+                    .addHeader("Content-Type", "application/json")
+                    .post(bodyJson.toRequestBody("application/json; charset=utf-8".toMediaType()))
+                    .build()
+
+                val pair = httpClient.newCall(req).execute().use { resp ->
+                    resp.code to resp.body?.string().orEmpty()
+                }
+                val code = pair.first
+                rawBody = pair.second
+                if (code in 200..299) {
+                    succeeded = true
+                    break
+                }
+                lastError = "$providerLabel HTTP $code: ${rawBody.take(300)}"
+                val isModelMissing = code == 404 || rawBody.contains("model_not_found")
+                if (attempt == 0 && isModelMissing) {
+                    val fallback = pickFallbackModel(fetchAvailableModels(effBase, apiKey), activeModel, effProvider)
+                    if (fallback != null && fallback != activeModel) {
+                        modelsToTry.add(fallback)
+                        attempt++
+                        continue
                     }
                 }
+                break
+            }
 
-                val assistantText = when {
-                    content.isNotBlank() -> content
-                    toolCallsOut.isNotEmpty() -> toolCallsOut.joinToString("\n") { "Suggested: tbrowser ${it.first}" }
-                    else -> "(empty response)"
-                }
-
-                val saved = saveSession(
-                    sessionData.copy(
-                        messages = sessionData.messages + listOf(
-                            StoredMessage(role = "user", content = prompt, ts = nowIso()),
-                            StoredMessage(role = "assistant", content = assistantText, ts = nowIso())
-                        )
-                    )
-                )
-                appendPromptLog(safeSession, "USER", prompt)
-                appendPromptLog(safeSession, "AGENT", assistantText)
-
-                AgentReply(
-                    success = true,
+            if (!succeeded) {
+                return@withContext AgentReply(
+                    success = false,
                     session = safeSession,
-                    model = effModel,
-                    content = assistantText,
-                    toolCalls = toolCallsOut,
+                    model = activeModel,
+                    content = "",
+                    toolCalls = emptyList(),
                     historyFile = getHistoryFile(safeSession).absolutePath,
-                    messageCount = saved.messages.size
+                    messageCount = sessionData.messages.size,
+                    error = lastError,
+                    provider = effProvider
                 )
             }
+
+            val parsed = chatRespAdapter.fromJson(rawBody)
+            val msg = parsed?.choices?.firstOrNull()?.message
+            val content = msg?.content.orEmpty()
+            val toolCallsOut = mutableListOf<Pair<String, String>>()
+            msg?.toolCalls?.forEach { tc ->
+                val rawArgs = tc.function?.arguments ?: "{}"
+                val parsedArgs = try { toolArgsAdapter.fromJson(rawArgs) } catch (_: Exception) { null }
+                val cmd = parsedArgs?.command.orEmpty()
+                if (cmd.isNotBlank()) {
+                    toolCallsOut.add(cmd to parsedArgs?.reason.orEmpty())
+                }
+            }
+
+            val assistantText = when {
+                content.isNotBlank() -> content
+                toolCallsOut.isNotEmpty() -> toolCallsOut.joinToString("\n") { "Suggested: tbrowser ${it.first}" }
+                else -> "(empty response)"
+            }
+
+            val saved = saveSession(
+                sessionData.copy(
+                    messages = sessionData.messages + listOf(
+                        StoredMessage(role = "user", content = prompt, ts = nowIso()),
+                        StoredMessage(role = "assistant", content = assistantText, ts = nowIso())
+                    )
+                )
+            )
+            appendPromptLog(safeSession, "USER", prompt)
+            appendPromptLog(safeSession, "AGENT", assistantText)
+
+            AgentReply(
+                success = true,
+                session = safeSession,
+                model = activeModel,
+                content = assistantText,
+                toolCalls = toolCallsOut,
+                historyFile = getHistoryFile(safeSession).absolutePath,
+                messageCount = saved.messages.size,
+                provider = effProvider
+            )
         } catch (e: Exception) {
             AgentReply(
                 success = false,
@@ -677,8 +789,42 @@ object GroqAgentManager {
                 toolCalls = emptyList(),
                 historyFile = getHistoryFile(safeSession).absolutePath,
                 messageCount = sessionData.messages.size,
-                error = "Groq request failed: ${e.message ?: "unknown error"}"
+                error = "$providerLabel request failed: ${e.message ?: "unknown error"}",
+                provider = effProvider
             )
         }
+    }
+
+    private fun fetchAvailableModels(baseUrl: String, apiKey: String): List<String> {
+        return try {
+            val req = Request.Builder()
+                .url("${baseUrl.trimEnd('/')}/models")
+                .addHeader("Authorization", "Bearer $apiKey")
+                .get()
+                .build()
+            httpClient.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) return emptyList()
+                val parsed = modelsRespAdapter.fromJson(resp.body?.string().orEmpty())
+                parsed?.data
+                    ?.map { it.id.trim().removePrefix("models/") }
+                    ?.filter { it.isNotEmpty() }
+                    ?: emptyList()
+            }
+        } catch (_: Exception) {
+            emptyList()
+        }
+    }
+
+    private fun pickFallbackModel(available: List<String>, failedModel: String, provider: String): String? {
+        val chatModels = available.filter { id ->
+            val low = id.lowercase(Locale.US)
+            id != failedModel && NON_CHAT_MODEL_HINTS.none { hint -> low.contains(hint) }
+        }
+        if (chatModels.isEmpty()) return null
+        val priority = if (provider == "gemini") GEMINI_FALLBACK_PRIORITY else MODEL_FALLBACK_PRIORITY
+        for (preferred in priority) {
+            if (preferred != failedModel && preferred in chatModels) return preferred
+        }
+        return chatModels.first()
     }
 }

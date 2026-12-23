@@ -32,7 +32,9 @@ object AgentRouteHandler {
         val prompt: String? = null,
         val session: String? = null,
         val model: String? = null,
+        val provider: String? = null,
         val apiKey: String? = null,
+        val geminiApiKey: String? = null,
         val reset: Boolean? = null,
         val command: String? = null
     )
@@ -73,14 +75,23 @@ object AgentRouteHandler {
         path: String,
         queryParams: Map<String, String>,
         payload: String?,
-        headerApiKey: String? = null
+        headerApiKey: String? = null,
+        headerGeminiKey: String? = null,
+        headerProvider: String? = null
     ): RouteReply {
         val bodyObj = parseBody(payload)
         return when (path) {
             "/agent/status" -> {
                 val session = queryParams["session"] ?: GroqAgentManager.DEFAULT_SESSION
-                val model = queryParams["model"] ?: GroqAgentManager.DEFAULT_MODEL
-                val body = GroqAgentManager.getStatusJson(session, headerApiKey, model)
+                val provider = queryParams["provider"] ?: headerProvider ?: bodyObj?.provider
+                val model = queryParams["model"] ?: bodyObj?.model ?: ""
+                val body = GroqAgentManager.getStatusJson(
+                    session = session,
+                    overrideKey = headerApiKey,
+                    model = model,
+                    provider = provider,
+                    overrideGeminiKey = headerGeminiKey ?: bodyObj?.geminiApiKey
+                )
                 RouteReply(200, "application/json; charset=utf-8", body, "Agent status ($session)")
             }
 
@@ -143,8 +154,10 @@ object AgentRouteHandler {
                     )
                 }
                 val session = bodyObj?.session ?: queryParams["session"] ?: GroqAgentManager.DEFAULT_SESSION
-                val model = bodyObj?.model ?: queryParams["model"] ?: GroqAgentManager.DEFAULT_MODEL
+                val provider = bodyObj?.provider ?: queryParams["provider"] ?: headerProvider
+                val model = bodyObj?.model ?: queryParams["model"] ?: ""
                 val keyOverride = headerApiKey ?: bodyObj?.apiKey
+                val geminiKeyOverride = headerGeminiKey ?: bodyObj?.geminiApiKey
                 val reset = bodyObj?.reset ?: queryParams["reset"]?.toBooleanStrictOrNull() ?: false
 
                 val reply = GroqAgentManager.chatWithHistory(
@@ -152,7 +165,9 @@ object AgentRouteHandler {
                     session = session,
                     model = model,
                     overrideKey = keyOverride,
-                    resetSession = reset
+                    resetSession = reset,
+                    provider = provider,
+                    overrideGeminiKey = geminiKeyOverride
                 )
                 val toolBodies = reply.toolCalls.map { (cmd, reason) ->
                     val check = GroqAgentManager.validateTbrowserCommand(cmd)
