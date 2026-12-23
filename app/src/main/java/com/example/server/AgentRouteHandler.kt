@@ -41,6 +41,7 @@ object AgentRouteHandler {
     data class CommandCheckBody(
         val status: String,
         val allowed: Boolean,
+        val privileged: Boolean,
         val command: String,
         val reason: String
     )
@@ -50,6 +51,7 @@ object AgentRouteHandler {
         val command: String,
         val reason: String,
         val allowed: Boolean,
+        val privileged: Boolean,
         val validation: String
     )
 
@@ -112,6 +114,7 @@ object AgentRouteHandler {
                     CommandCheckBody(
                         status = if (res.allowed) "ok" else "blocked",
                         allowed = res.allowed,
+                        privileged = res.isPrivileged,
                         command = res.normalizedCommand,
                         reason = res.reason
                     )
@@ -157,6 +160,7 @@ object AgentRouteHandler {
                         command = check.normalizedCommand,
                         reason = reason,
                         allowed = check.allowed,
+                        privileged = check.isPrivileged,
                         validation = check.reason
                     )
                 }

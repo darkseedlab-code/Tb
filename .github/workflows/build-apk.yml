@@ -41,10 +41,18 @@ jobs:
 
       - name: Prepare Environment & Secrets
         run: |
-          # Create .env from template if not present
-          if [ ! -f ".env" ] && [ -f ".env.example" ]; then
-            cp .env.example .env
+          # Create .env from template if not present, and guarantee GROQ_API_KEY exists for Secrets Gradle Plugin
+          if [ ! -f ".env" ]; then
+            if [ -f ".env.example" ]; then
+              cp .env.example .env
+            else
+              touch .env
+            fi
           fi
+          if ! grep -qE '^GROQ_API_KEY=' .env 2>/dev/null; then
+            echo "GROQ_API_KEY=MY_GROQ_API_KEY" >> .env
+          fi
+          echo "Configured .env keys: $(grep -E '^[A-Za-z_][A-Za-z0-9_]*=' .env | cut -d= -f1 | tr '\n' ' ')"
 
           # Prefer repo's debug.keystore.base64 (matches AI Studio signature); otherwise keep cached persistent keystore
           if [ -f "debug.keystore.base64" ] && [ -s "debug.keystore.base64" ]; then

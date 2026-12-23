@@ -8,6 +8,39 @@ object TermuxCliScriptGenerator {
 
     const val CLI_VERSION = "7.0.0"
 
+    private val AGENT_META_COMMANDS = setOf("-a", "--agent", "agent", "ask")
+
+    @Volatile
+    private var cachedTopLevelCommands: Set<String>? = null
+
+    /**
+     * Dynamically extracts every top-level tbrowser CLI command & alias from the
+     * generated script (excluding recursive agent entrypoints) so the AI agent
+     * automatically supports 100% of tbrowser commands and tools without drift.
+     */
+    fun extractAllTopLevelCommands(): Set<String> {
+        cachedTopLevelCommands?.let { return it }
+        val script = generateTermuxBashCliScript(8765)
+        val mainIdx = script.indexOf("case \"\$cmd\" in")
+        if (mainIdx < 0) return emptySet()
+        val mainBlock = script.substring(mainIdx)
+        val armRegex = Regex("^    ([a-zA-Z0-9_|?*\".,-]+)\\)")
+        val names = linkedSetOf<String>()
+        for (line in mainBlock.lines()) {
+            val match = armRegex.find(line) ?: continue
+            val rawPattern = match.groupValues[1]
+            if (rawPattern == "*") continue
+            for (token in rawPattern.split("|")) {
+                val clean = token.trim().removeSurrounding("\"").lowercase()
+                if (clean.isNotEmpty() && clean != "*" && clean !in AGENT_META_COMMANDS) {
+                    names.add(clean)
+                }
+            }
+        }
+        cachedTopLevelCommands = names
+        return names
+    }
+
     fun generateTermuxBashCliScript(port: Int): String {
         val d = "$"
         return """#!/usr/bin/env bash

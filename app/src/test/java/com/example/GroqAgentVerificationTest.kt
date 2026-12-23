@@ -29,24 +29,42 @@ class GroqAgentVerificationTest {
 
     @Test
     fun groqAgentManager_validatorsMaskingAndSessionSanitization_workSafely() {
-        // Allowed safe tbrowser commands
-        assertTrue(GroqAgentManager.validateTbrowserCommand("open https://example.com").allowed)
+        // Dynamic command extraction discovers the full tbrowser toolset
+        val allKnown = TermuxCliScriptGenerator.extractAllTopLevelCommands()
+        assertTrue("Expected > 180 dynamically extracted tbrowser commands, got ${allKnown.size}", allKnown.size > 180)
+        val shellExecSubs = setOf("root-exec", "su-run", "nh-exec", "kali")
+        for (cmd in allKnown) {
+            val sample = if (cmd in shellExecSubs) "$cmd id" else cmd
+            val res = GroqAgentManager.validateTbrowserCommand(sample)
+            assertTrue("Command '$sample' should be allowed, got: ${res.reason}", res.allowed)
+        }
+
+        // Standard & quoted JS/macro commands allowed without privileged flag
+        val openRes = GroqAgentManager.validateTbrowserCommand("open https://example.com")
+        assertTrue(openRes.allowed && !openRes.isPrivileged)
         assertTrue(GroqAgentManager.validateTbrowserCommand("tbrowser headers").allowed)
         assertTrue(GroqAgentManager.validateTbrowserCommand("links --json").allowed)
         assertTrue(GroqAgentManager.validateTbrowserCommand("proxify status").allowed)
         assertTrue(GroqAgentManager.validateTbrowserCommand("traffic list").allowed)
+        assertTrue(GroqAgentManager.validateTbrowserCommand("""eval "document.title && 1"""").allowed)
+        assertTrue(GroqAgentManager.validateTbrowserCommand("""macro add smoke "open https://example.com; scroll down"""").allowed)
 
-        // Blocked dangerous / chained / recursive commands
+        // Privileged commands allowed with isPrivileged=true
+        listOf("root-exec id", "kali uname -a", "proxify clear", "clearcookies", "nh-update", "session del prod").forEach { cmd ->
+            val res = GroqAgentManager.validateTbrowserCommand(cmd)
+            assertTrue("Expected privileged command '$cmd' allowed, got: ${res.reason}", res.allowed)
+            assertTrue("Expected '$cmd' flagged privileged", res.isPrivileged)
+        }
+
+        // Blocked unquoted shell injection, recursive agent calls, and brick-risk commands
         assertFalse(GroqAgentManager.validateTbrowserCommand("open https://example.com; rm -rf /").allowed)
         assertFalse(GroqAgentManager.validateTbrowserCommand("headers | cat /etc/passwd").allowed)
         assertFalse(GroqAgentManager.validateTbrowserCommand("eval `id`").allowed)
         assertFalse(GroqAgentManager.validateTbrowserCommand("open $(whoami)").allowed)
-        assertFalse(GroqAgentManager.validateTbrowserCommand("root-exec id").allowed)
-        assertFalse(GroqAgentManager.validateTbrowserCommand("nh-exec whoami").allowed)
-        assertFalse(GroqAgentManager.validateTbrowserCommand("proxify clear").allowed)
-        assertFalse(GroqAgentManager.validateTbrowserCommand("session del prod").allowed)
         assertFalse(GroqAgentManager.validateTbrowserCommand("-a \"loop\"").allowed)
         assertFalse(GroqAgentManager.validateTbrowserCommand("agent key leak").allowed)
+        assertFalse(GroqAgentManager.validateTbrowserCommand("root-exec rm -rf /").allowed)
+        assertFalse(GroqAgentManager.validateTbrowserCommand("kali mkfs.ext4 /dev/sda1").allowed)
 
         // Session sanitization blocks path traversal
         assertEquals(".._.._etc", GroqAgentManager.sanitizeSession("../../etc"))
@@ -88,10 +106,16 @@ class GroqAgentVerificationTest {
             listOf("/agent/status", "/agent/chat", "/agent/history", "/agent/sessions", "/agent/clear", "/agent/command")
                 .forEach { assertTrue("Route missing: $it", TermuxHttpServer.isRouteSupported(it)) }
 
-            // /agent/command blocks dangerous command
-            val rBlk = AgentRouteHandler.handle("/agent/command", mapOf("cmd" to "root-exec id"), null)
+            // /agent/command blocks destructive brick-risk command
+            val rBlk = AgentRouteHandler.handle("/agent/command", mapOf("cmd" to "root-exec rm -rf /"), null)
             assertEquals(403, rBlk.statusCode)
             assertTrue(rBlk.body.contains("\"allowed\": false") || rBlk.body.contains("\"allowed\":false"))
+
+            // /agent/command allows non-destructive privileged command with privileged=true
+            val rPriv = AgentRouteHandler.handle("/agent/command", mapOf("cmd" to "root-exec id"), null)
+            assertEquals(200, rPriv.statusCode)
+            assertTrue(rPriv.body.contains("\"allowed\": true") || rPriv.body.contains("\"allowed\":true"))
+            assertTrue(rPriv.body.contains("\"privileged\": true") || rPriv.body.contains("\"privileged\":true"))
 
             // Turn 1 via /agent/chat
             val r1 = AgentRouteHandler.handle(
@@ -224,13 +248,19 @@ class GroqAgentVerificationTest {
             assertTrue(oStat.contains("gsk_te********"))
             assertFalse(oStat.contains("secret_12345"))
 
-            // 4. Turn 1: agent invokes allowed command (`open https://example.com`) + blocked command (`root-exec id`)
+            // 4. Turn 1: agent invokes allowed normal cmd, quoted JS cmd, privileged cmd (skipped w/o --yes-all), & blocked brick cmd
             val (c1, o1) = runCli("-a", "open example.com and check status", "--yes")
             assertEquals("Turn 1 failed:\n$o1", 0, c1)
+            val toolMatch = Regex("""tools=(\d+)""").find(o1)
+            val toolCount = toolMatch?.groupValues?.get(1)?.toIntOrNull() ?: 0
+            assertTrue("Expected CLI to load > 180 real tbrowser tools, got:\n$o1", toolCount > 180)
             assertTrue("Expected tool execution output:\n$o1", o1.contains("Proposed: tbrowser open https://example.com"))
-            assertTrue("Expected unsafe command blocked:\n$o1", o1.contains("Blocked:"))
+            assertTrue("Expected quoted JS eval execution:\n$o1", o1.contains("Proposed: tbrowser eval \"1 && 2\""))
+            assertTrue("Expected privileged command skipped under --yes:\n$o1", o1.contains("[PRIVILEGED] Proposed: tbrowser root-exec id") && o1.contains("--yes-all"))
+            assertTrue("Expected destructive brick command blocked:\n$o1", o1.contains("Blocked:"))
             assertTrue("Expected final summary:\n$o1", o1.contains("Turn 1 complete"))
             assertTrue("Expected mock tbrowser /open hit, got $tbrowserHits", tbrowserHits.contains("/open"))
+            assertTrue("Expected mock tbrowser /eval hit, got $tbrowserHits", tbrowserHits.contains("/eval"))
 
             val histFile = File(tmpHistDir, "tbrowser_agent_history_default.json")
             assertTrue("History JSON must be saved in tmp dir", histFile.exists())
@@ -348,7 +378,7 @@ class GroqAgentVerificationTest {
             captured.add(body)
             val n = step.incrementAndGet()
             val reply = when (n) {
-                1 -> """{"choices":[{"message":{"role":"assistant","tool_calls":[{"id":"tc_open","type":"function","function":{"name":"run_tbrowser","arguments":"{\"command\":\"open https://example.com\",\"reason\":\"Open target page\"}"}},{"id":"tc_bad","type":"function","function":{"name":"run_tbrowser","arguments":"{\"command\":\"root-exec id\",\"reason\":\"Should be blocked\"}"}}]}}]}"""
+                1 -> """{"choices":[{"message":{"role":"assistant","tool_calls":[{"id":"tc_open","type":"function","function":{"name":"run_tbrowser","arguments":"{\"command\":\"open https://example.com\",\"reason\":\"Open target page\"}"}},{"id":"tc_eval","type":"function","function":{"name":"run_tbrowser","arguments":"{\"command\":\"eval \\\"1 && 2\\\"\",\"reason\":\"Quoted JS logic\"}"}},{"id":"tc_priv","type":"function","function":{"name":"run_tbrowser","arguments":"{\"command\":\"root-exec id\",\"reason\":\"Privileged check\"}"}},{"id":"tc_bad","type":"function","function":{"name":"run_tbrowser","arguments":"{\"command\":\"root-exec rm -rf /\",\"reason\":\"Should be blocked\"}"}}]}}]}"""
                 2 -> """{"choices":[{"message":{"role":"assistant","content":"Turn 1 complete: opened example.com and blocked unsafe command."}}]}"""
                 else -> """{"choices":[{"message":{"role":"assistant","content":"Remembered Turn 1 and ready for links check."}}]}"""
             }
