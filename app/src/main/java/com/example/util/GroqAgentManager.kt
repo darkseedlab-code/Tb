@@ -682,14 +682,16 @@ object GroqAgentManager {
         val providerLabel = if (isGemini) "Gemini" else "Groq"
         return@withContext try {
             val modelsToTry = mutableListOf(effModel)
+            val triedModels = mutableSetOf<String>()
             var activeModel = effModel
             var lastError = ""
             var rawBody = ""
             var succeeded = false
 
             var attempt = 0
-            while (attempt < 2) {
+            while (attempt < modelsToTry.size && attempt < 3) {
                 activeModel = modelsToTry[attempt]
+                triedModels.add(activeModel)
                 val bodyJson = chatReqAdapter.toJson(
                     GroqChatRequest(
                         model = activeModel,
@@ -715,9 +717,16 @@ object GroqAgentManager {
                 }
                 lastError = "$providerLabel HTTP $code: ${rawBody.take(300)}"
                 val isModelMissing = code == 404 || rawBody.contains("model_not_found")
-                if (attempt == 0 && isModelMissing) {
-                    val fallback = pickFallbackModel(fetchAvailableModels(effBase, apiKey), activeModel, effProvider)
-                    if (fallback != null && fallback != activeModel) {
+                val isOverloaded = code == 503 || code == 504 || rawBody.contains("UNAVAILABLE") || rawBody.contains("high demand", ignoreCase = true)
+                if ((isModelMissing || isOverloaded) && modelsToTry.size < 3) {
+                    val priority = if (isGemini) GEMINI_FALLBACK_PRIORITY else MODEL_FALLBACK_PRIORITY
+                    val fallback = if (isOverloaded) {
+                        priority.firstOrNull { it !in triedModels }
+                            ?: pickFallbackModel(fetchAvailableModels(effBase, apiKey), triedModels, effProvider)
+                    } else {
+                        pickFallbackModel(fetchAvailableModels(effBase, apiKey), triedModels, effProvider)
+                    }
+                    if (fallback != null && fallback !in triedModels) {
                         modelsToTry.add(fallback)
                         attempt++
                         continue
@@ -815,15 +824,15 @@ object GroqAgentManager {
         }
     }
 
-    private fun pickFallbackModel(available: List<String>, failedModel: String, provider: String): String? {
+    private fun pickFallbackModel(available: List<String>, triedModels: Set<String>, provider: String): String? {
         val chatModels = available.filter { id ->
             val low = id.lowercase(Locale.US)
-            id != failedModel && NON_CHAT_MODEL_HINTS.none { hint -> low.contains(hint) }
+            id !in triedModels && NON_CHAT_MODEL_HINTS.none { hint -> low.contains(hint) }
         }
         if (chatModels.isEmpty()) return null
         val priority = if (provider == "gemini") GEMINI_FALLBACK_PRIORITY else MODEL_FALLBACK_PRIORITY
         for (preferred in priority) {
-            if (preferred != failedModel && preferred in chatModels) return preferred
+            if (preferred !in triedModels && preferred in chatModels) return preferred
         }
         return chatModels.first()
     }

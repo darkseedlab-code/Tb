@@ -914,37 +914,37 @@ def main():
     print(f"💾 History: {hist_path}")
 
     executed_digest = []
+    failed_models = set()
     final_answer = ""
     aborted = False
 
+    def next_alt_model(cur_model, is_overload=False):
+        prio = GEMINI_FALLBACK_PRIORITY if provider == "gemini" else MODEL_FALLBACK_PRIORITY
+        if is_overload:
+            for cand in prio:
+                if cand != cur_model and cand not in failed_models:
+                    return cand
+        avail = [m for m in fetch_available_models(api_base, api_key) if m not in failed_models]
+        return pick_fallback_model(avail, cur_model, provider=provider)
+
     for step in range(1, max_steps + 1):
-        try:
-            resp = call_llm(api_base, api_key, model, active_msgs, provider=provider)
-        except Exception as e:
-            err_s = str(e)
-            if "HTTP 404" in err_s or "model_not_found" in err_s:
-                alt = pick_fallback_model(fetch_available_models(api_base, api_key), model, provider=provider)
-                if alt:
-                    print(f"[i] Model '{model}' unavailable — auto-switching to '{alt}' (save with: tbrowser agent model {alt})")
-                    model = alt
-                    try:
-                        resp = call_llm(api_base, api_key, model, active_msgs, provider=provider)
-                    except Exception as e2:
-                        print(f"[!] {e2}", file=sys.stderr)
-                        append_log(log_path, "USER", prompt)
-                        append_log(log_path, "ERROR", str(e2))
-                        sys.exit(1)
-                else:
-                    print(f"[!] {err_s}", file=sys.stderr)
-                    if executed_digest:
-                        partial = f"Stopped early ({err_s[:160]}).\n[Commands this turn: " + " ; ".join(executed_digest) + "]"
-                        data["messages"].append({"role": "user", "content": prompt, "ts": now_iso()})
-                        data["messages"].append({"role": "assistant", "content": partial, "ts": now_iso()})
-                        save_history(hist_path, data)
-                    append_log(log_path, "USER", prompt)
-                    append_log(log_path, "ERROR", err_s)
-                    sys.exit(1)
-            else:
+        resp = None
+        for _fb_try in range(3):
+            try:
+                resp = call_llm(api_base, api_key, model, active_msgs, provider=provider)
+                break
+            except Exception as e:
+                err_s = str(e)
+                is_missing = ("HTTP 404" in err_s or "model_not_found" in err_s)
+                is_overload = ("HTTP 503" in err_s or "HTTP 504" in err_s or "UNAVAILABLE" in err_s or "high demand" in err_s.lower())
+                if is_missing or is_overload:
+                    failed_models.add(model)
+                    alt = next_alt_model(model, is_overload=is_overload)
+                    if alt and alt not in failed_models:
+                        why = "overloaded (503/504)" if is_overload else "unavailable (404)"
+                        print(f"  [i] Model '{model}' {why} — auto-switching to '{alt}' (save: tbrowser agent model {alt})", flush=True)
+                        model = alt
+                        continue
                 print(f"[!] {err_s}", file=sys.stderr)
                 if executed_digest:
                     partial = f"Stopped early ({err_s[:160]}).\n[Commands this turn: " + " ; ".join(executed_digest) + "]"
@@ -954,6 +954,9 @@ def main():
                 append_log(log_path, "USER", prompt)
                 append_log(log_path, "ERROR", err_s)
                 sys.exit(1)
+        if resp is None:
+            print("[!] All fallback models failed.", file=sys.stderr)
+            sys.exit(1)
 
         choices = resp.get("choices") or []
         if not choices:

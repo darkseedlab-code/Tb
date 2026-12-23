@@ -413,9 +413,9 @@ class GroqAgentVerificationTest {
                             )
                             body.contains("gemini-4-hydrogen") -> sendJsonWithStatus(
                                 client,
-                                404,
-                                "Not Found",
-                                """{"error":{"message":"model not found"}}"""
+                                503,
+                                "Service Unavailable",
+                                """{"error":{"code":503,"message":"This model is currently experiencing high demand.","status":"UNAVAILABLE"}}"""
                             )
                             else -> sendJson(
                                 client,
