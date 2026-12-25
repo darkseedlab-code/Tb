@@ -1,0 +1,364 @@
+package com.example
+
+import com.example.server.TermuxCliScriptGenerator
+import com.sun.net.httpserver.HttpServer
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import java.io.File
+import java.net.InetSocketAddress
+import java.nio.charset.StandardCharsets
+import java.nio.file.Files
+import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.atomic.AtomicInteger
+
+class RootAgentVerificationTest {
+
+    private fun writeScript(dir: File): File {
+        val script = TermuxCliScriptGenerator.generateTermuxBashCliScript(8765)
+        val f = File(dir, "tbrowser")
+        f.writeText(script, StandardCharsets.UTF_8)
+        f.setExecutable(true)
+        return f
+    }
+
+    private fun makeFakeSuBin(dir: File): File {
+        val binDir = File(dir, "fakebin").apply { mkdirs() }
+        val su = File(binDir, "su")
+        su.writeText(
+            """#!/usr/bin/env bash
+if [ "$1" = "-c" ]; then
+    shift
+fi
+echo "[FAKE_SU_RAN] $*"
+exit 0
+""",
+            StandardCharsets.UTF_8,
+        )
+        su.setExecutable(true)
+        return binDir
+    }
+
+    @Test
+    fun generatedScriptPassesBashSyntaxAndExcludesRootMetaFlags() {
+        val dir = Files.createTempDirectory("tb_ra_syntax_").toFile()
+        try {
+            val scriptFile = writeScript(dir)
+            val proc = ProcessBuilder("bash", "-n", scriptFile.absolutePath)
+                .redirectErrorStream(true)
+                .start()
+            val out = proc.inputStream.bufferedReader().readText()
+            assertEquals("bash -n failed:\n$out", 0, proc.waitFor())
+
+            val cmds = TermuxCliScriptGenerator.extractAllTopLevelCommands()
+            assertFalse("'-r' must not be in browser agent tool allowlist", "-r" in cmds)
+            assertFalse("'--root-agent' must not be in browser agent tool allowlist", "--root-agent" in cmds)
+            assertFalse("'-ra' must not be in browser agent tool allowlist", "-ra" in cmds)
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun rootAgentUsesZeroTbrowserServerCallsRunsOpenCodeToolsWithColorsAndBlocksRootWithoutInteractiveYn() {
+        val dir = Files.createTempDirectory("tb_ra_e2e_").toFile()
+        val workspace = File(dir, "work").apply { mkdirs() }
+        val tmpDir = File(dir, "tmp").apply { mkdirs() }
+        val fakeBin = makeFakeSuBin(dir)
+        val trapHits = CopyOnWriteArrayList<String>()
+        val llmRequests = CopyOnWriteArrayList<String>()
+        val turnCounter = AtomicInteger(0)
+
+        // Trap server pretending to be tbrowser :8765 — MUST receive 0 hits!
+        val trapServer = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        val trapPort = trapServer.address.port
+        trapServer.createContext("/") { ex ->
+            trapHits.add("${ex.requestMethod} ${ex.requestURI}")
+            val body = "TRAP".toByteArray()
+            ex.sendResponseHeaders(200, body.size.toLong())
+            ex.responseBody.use { it.write(body) }
+        }
+        trapServer.start()
+
+        // Mock OpenAI-compatible LLM server
+        val llmServer = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        val llmPort = llmServer.address.port
+        llmServer.createContext("/v1/chat/completions") { ex ->
+            val reqBody = ex.requestBody.bufferedReader(StandardCharsets.UTF_8).readText()
+            llmRequests.add(reqBody)
+            val step = turnCounter.incrementAndGet()
+            val respJson = when (step) {
+                1 -> """{
+                    "choices": [{
+                        "message": {
+                            "role": "assistant",
+                            "reasoning_content": "Let me create and edit hello.txt, check normal shell, and request root.",
+                            "content": "<think>Checking quoted sudo safety too.</think>",
+                            "tool_calls": [
+                                {"id":"c1","type":"function","function":{"name":"write_file","arguments":"{\"path\":\"hello.txt\",\"content\":\"line one\\nold value\\n\"}"}},
+                                {"id":"c2","type":"function","function":{"name":"edit_file","arguments":"{\"path\":\"hello.txt\",\"old_text\":\"old value\",\"new_text\":\"new value\"}"}},
+                                {"id":"c3","type":"function","function":{"name":"read_file","arguments":"{\"path\":\"hello.txt\"}"}},
+                                {"id":"c4","type":"function","function":{"name":"list_dir","arguments":"{\"path\":\".\"}"}},
+                                {"id":"c5","type":"function","function":{"name":"search_files","arguments":"{\"pattern\":\"new value\",\"path\":\".\"}"}},
+                                {"id":"c6","type":"function","function":{"name":"run_shell","arguments":"{\"command\":\"echo 'sudo is just text'\",\"reason\":\"verify quoted string is non-root\"}"}},
+                                {"id":"c7","type":"function","function":{"name":"run_shell","arguments":"{\"command\":\"su -c id\",\"reason\":\"test escalation reclassification\"}"}},
+                                {"id":"c8","type":"function","function":{"name":"run_root","arguments":"{\"command\":\"cat /data/local/test\",\"reason\":\"test mandatory y/n gate\"}"}},
+                                {"id":"c9","type":"function","function":{"name":"run_root","arguments":"{\"command\":\"rm -rf /\",\"reason\":\"brick guard test\"}"}},
+                                {"id":"c10","type":"function","function":{"name":"run_tbrowser","arguments":"{\"command\":\"open https://example.com\"}"}}
+                            ]
+                        }
+                    }]
+                }"""
+                2 -> """{
+                    "choices": [{
+                        "message": {
+                            "role": "assistant",
+                            "content": "All OpenCode checks complete in white text."
+                        }
+                    }]
+                }"""
+                else -> """{
+                    "choices": [{
+                        "message": {
+                            "role": "assistant",
+                            "content": "Turn 2 recalled memory cleanly."
+                        }
+                    }]
+                }"""
+            }
+            val bytes = respJson.toByteArray(StandardCharsets.UTF_8)
+            ex.responseHeaders.add("Content-Type", "application/json")
+            ex.sendResponseHeaders(200, bytes.size.toLong())
+            ex.responseBody.use { it.write(bytes) }
+        }
+        llmServer.start()
+
+        try {
+            val scriptFile = writeScript(dir)
+            val envMap = mapOf(
+                "GROQ_API_KEY" to "gsk_test_only_123456",
+                "GROQ_API_BASE" to "http://127.0.0.1:$llmPort/v1",
+                "GROQ_MODEL" to "openai/gpt-oss-120b",
+                "AGENT_PROVIDER" to "groq",
+                "TBROWSER_PORT" to trapPort.toString(),
+                "TBROWSER_AGENT_TMP" to tmpDir.absolutePath,
+                "TBROWSER_AGENT_CONF" to File(dir, "missing.env").absolutePath,
+                "PATH" to "${fakeBin.absolutePath}:${System.getenv("PATH")}",
+            )
+
+            // Turn 1 using: tbrowser -r -a "..." --yes-all
+            val pb1 = ProcessBuilder(
+                "bash", scriptFile.absolutePath,
+                "-r", "-a", "Run OpenCode check", "--yes-all",
+                "--session", "opencode_test", "--cwd", workspace.absolutePath,
+            ).redirectErrorStream(true)
+            pb1.environment().putAll(envMap)
+            val p1 = pb1.start()
+            val out1 = p1.inputStream.bufferedReader(StandardCharsets.UTF_8).readText()
+            assertEquals("Turn 1 exit non-zero:\n$out1", 0, p1.waitFor())
+
+            // 1. Strictly 0% tbrowser server hits!
+            assertTrue("Expected 0 hits to trap tbrowser server, got: $trapHits", trapHits.isEmpty())
+
+            // 2. Verify run_tbrowser is NOT in tool definitions sent to LLM
+            assertFalse("run_tbrowser tool must NOT be exposed in -r mode", llmRequests[0].contains("\"name\": \"run_tbrowser\""))
+            assertTrue("run_root tool must be exposed", llmRequests[0].contains("\"name\": \"run_root\""))
+
+            // 3. Exact ANSI colors: white AI, green normal cmd, red root cmd
+            assertTrue("Missing bright white ANSI for AI thinking/output:\n$out1", out1.contains("\u001B[97m"))
+            assertTrue("Missing bright green ANSI for normal shell command:\n$out1", out1.contains("\u001B[92m"))
+            assertTrue("Missing bright red ANSI for root commands:\n$out1", out1.contains("\u001B[1;91m") || out1.contains("\u001B[91m"))
+
+            // 4. OpenCode file tools + diff + non-root quoted 'sudo' ran automatically under --yes-all
+            val editedFile = File(workspace, "hello.txt")
+            assertTrue("write_file/edit_file failed", editedFile.exists() && editedFile.readText().contains("new value"))
+            assertTrue("Expected colored unified diff '-' line", out1.contains("-old value"))
+            assertTrue("Expected colored unified diff '+' line", out1.contains("+new value"))
+            assertTrue("Quoted 'sudo' string should auto-run as normal shell", out1.contains("sudo is just text"))
+
+            // 5. Mandatory root gate: NEITHER escalated su NOR run_root ran without interactive y/n!
+            assertFalse("FAKE_SU_RAN must NEVER trigger without interactive y/n:\n$out1", out1.contains("[FAKE_SU_RAN]"))
+            assertTrue("Escalated su must be caught as ROOT ESCALATION", out1.contains("ROOT ESCALATION"))
+            assertTrue("Brick-guard must block rm -rf /", out1.contains("BLOCKED BY BRICK-GUARD"))
+            assertTrue("Hallucinated run_tbrowser must be blocked", out1.contains("Blocked unknown/disallowed tool: run_tbrowser"))
+
+            // 6. Verify Turn 2 loads persistent /tmp memory AND works with reversed order (-a ... -r)
+            val histFile = File(tmpDir, "tbrowser_root_agent_history_opencode_test.json")
+            assertTrue("Persistent /tmp history file missing", histFile.exists())
+
+            val pb2 = ProcessBuilder(
+                "bash", scriptFile.absolutePath,
+                "-a", "Continue from memory", "-r", "--yes-all",
+                "--session", "opencode_test", "--cwd", workspace.absolutePath,
+            ).redirectErrorStream(true)
+            pb2.environment().putAll(envMap)
+            val p2 = pb2.start()
+            val out2 = p2.inputStream.bufferedReader(StandardCharsets.UTF_8).readText()
+            assertEquals("Turn 2 exit non-zero:\n$out2", 0, p2.waitFor())
+            assertTrue("Reversed '-a ... -r' must also make 0 hits to :8765", trapHits.isEmpty())
+            assertTrue("Turn 2 must carry Turn 1 history", llmRequests.last().contains("Run OpenCode check"))
+            assertTrue("Turn 2 output missing", out2.contains("Turn 2 recalled memory cleanly."))
+        } finally {
+            trapServer.stop(0)
+            llmServer.stop(0)
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun interactivePtyEnforcesPerCommandYnForEveryRootCommandEvenWithYesAll() {
+        val dir = Files.createTempDirectory("tb_ra_pty_").toFile()
+        val workspace = File(dir, "work").apply { mkdirs() }
+        val tmpDir = File(dir, "tmp").apply { mkdirs() }
+        val fakeBin = makeFakeSuBin(dir)
+        val turnCounter = AtomicInteger(0)
+
+        val llmServer = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        val llmPort = llmServer.address.port
+        llmServer.createContext("/v1/chat/completions") { ex ->
+            ex.requestBody.readBytes()
+            val step = turnCounter.incrementAndGet()
+            val respJson = if (step == 1) {
+                """{
+                    "choices": [{
+                        "message": {
+                            "role": "assistant",
+                            "tool_calls": [
+                                {"id":"r1","type":"function","function":{"name":"run_root","arguments":"{\"command\":\"echo FIRST_ROOT\",\"reason\":\"should be declined\"}"}},
+                                {"id":"r2","type":"function","function":{"name":"run_root","arguments":"{\"command\":\"echo SECOND_ROOT\",\"reason\":\"should be approved\"}"}}
+                            ]
+                        }
+                    }]
+                }"""
+            } else {
+                """{
+                    "choices": [{
+                        "message": {"role": "assistant", "content": "PTY approval check done."}
+                    }]
+                }"""
+            }
+            val bytes = respJson.toByteArray(StandardCharsets.UTF_8)
+            ex.responseHeaders.add("Content-Type", "application/json")
+            ex.sendResponseHeaders(200, bytes.size.toLong())
+            ex.responseBody.use { it.write(bytes) }
+        }
+        llmServer.start()
+
+        try {
+            val scriptFile = writeScript(dir)
+            // Drive real interactive PTY: answer 'n' to first root prompt, 'y' to second root prompt!
+            val ptyDriver = """
+import fcntl, os, pty, select, subprocess, sys, termios, time
+master, slave = pty.openpty()
+env = os.environ.copy()
+def _setup_ctty():
+    os.setsid()
+    fcntl.ioctl(slave, termios.TIOCSCTTY, 0)
+p = subprocess.Popen(
+    ["bash", sys.argv[1], "-ra", "Run two root cmds", "--yes-all", "--session", "pty_s", "--cwd", sys.argv[2]],
+    stdin=slave, stdout=slave, stderr=slave, env=env, close_fds=True, preexec_fn=_setup_ctty
+)
+os.close(slave)
+buf = b""
+answers = [b"n\n", b"y\n"]
+ans_idx = 0
+deadline = time.time() + 25
+while time.time() < deadline:
+    r, _, _ = select.select([master], [], [], 0.2)
+    if r:
+        try:
+            chunk = os.read(master, 4096)
+        except OSError:
+            break
+        if not chunk:
+            break
+        buf += chunk
+        while ans_idx < len(answers) and buf.count(b"Allow ROOT command?") > ans_idx:
+            os.write(master, answers[ans_idx])
+            ans_idx += 1
+    elif p.poll() is not None:
+        break
+p.wait(timeout=5)
+os.close(master)
+sys.stdout.buffer.write(buf)
+sys.exit(p.returncode or 0)
+""".trimIndent()
+
+            val pb = ProcessBuilder("python3", "-c", ptyDriver, scriptFile.absolutePath, workspace.absolutePath)
+                .redirectErrorStream(true)
+            pb.environment().putAll(
+                mapOf(
+                    "GROQ_API_KEY" to "gsk_test_pty_123456",
+                    "GROQ_API_BASE" to "http://127.0.0.1:$llmPort/v1",
+                    "GROQ_MODEL" to "openai/gpt-oss-120b",
+                    "AGENT_PROVIDER" to "groq",
+                    "TBROWSER_AGENT_TMP" to tmpDir.absolutePath,
+                    "TBROWSER_AGENT_CONF" to File(dir, "missing.env").absolutePath,
+                    "PATH" to "${fakeBin.absolutePath}:${System.getenv("PATH")}",
+                )
+            )
+            val p = pb.start()
+            val out = p.inputStream.bufferedReader(StandardCharsets.UTF_8).readText()
+            assertEquals("PTY run exit non-zero:\n$out", 0, p.waitFor())
+            assertTrue("First root command must be declined on 'n':\n$out", out.contains("Declined by user"))
+            assertFalse("FIRST_ROOT must NOT execute when declined:\n$out", out.contains("[FAKE_SU_RAN] echo FIRST_ROOT"))
+            assertTrue("SECOND_ROOT MUST execute when approved with 'y':\n$out", out.contains("[FAKE_SU_RAN] echo SECOND_ROOT"))
+            assertTrue("Final AI response missing:\n$out", out.contains("PTY approval check done."))
+        } finally {
+            llmServer.stop(0)
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun gemini503AutoFailoverWorksInRootAgentMode() {
+        val dir = Files.createTempDirectory("tb_ra_gemini_").toFile()
+        val tmpDir = File(dir, "tmp").apply { mkdirs() }
+        val seenModels = CopyOnWriteArrayList<String>()
+
+        val llmServer = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        val llmPort = llmServer.address.port
+        llmServer.createContext("/v1beta/openai/chat/completions") { ex ->
+            val req = ex.requestBody.bufferedReader(StandardCharsets.UTF_8).readText()
+            val m = Regex("\"model\"\\s*:\\s*\"([^\"]+)\"").find(req)?.groupValues?.get(1) ?: ""
+            seenModels.add(m)
+            if (m == "gemini-4-hydrogen") {
+                val err = """[{"error":{"code":503,"message":"high demand","status":"UNAVAILABLE"}}]""".toByteArray()
+                ex.sendResponseHeaders(503, err.size.toLong())
+                ex.responseBody.use { it.write(err) }
+            } else {
+                val ok = """{"choices":[{"message":{"role":"assistant","content":"Failover worked on $m"}}]}""".toByteArray()
+                ex.responseHeaders.add("Content-Type", "application/json")
+                ex.sendResponseHeaders(200, ok.size.toLong())
+                ex.responseBody.use { it.write(ok) }
+            }
+        }
+        llmServer.start()
+
+        try {
+            val scriptFile = writeScript(dir)
+            val pb = ProcessBuilder(
+                "bash", scriptFile.absolutePath,
+                "-r", "-a", "hello", "--gemini", "--yes-all",
+            ).redirectErrorStream(true)
+            pb.environment().putAll(
+                mapOf(
+                    "GEMINI_API_KEY" to "AQ_test_key_123456",
+                    "GEMINI_API_BASE" to "http://127.0.0.1:$llmPort/v1beta/openai",
+                    "GEMINI_MODEL" to "gemini-4-hydrogen",
+                    "TBROWSER_AGENT_TMP" to tmpDir.absolutePath,
+                    "TBROWSER_AGENT_CONF" to File(dir, "missing.env").absolutePath,
+                )
+            )
+            val p = pb.start()
+            val out = p.inputStream.bufferedReader(StandardCharsets.UTF_8).readText()
+            assertEquals("Gemini failover run failed:\n$out", 0, p.waitFor())
+            assertEquals(listOf("gemini-4-hydrogen", "gemini-3.5-flash-lite"), seenModels)
+            assertTrue("Expected failover response:\n$out", out.contains("Failover worked on gemini-3.5-flash-lite"))
+        } finally {
+            llmServer.stop(0)
+            dir.deleteRecursively()
+        }
+    }
+}

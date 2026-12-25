@@ -32,6 +32,16 @@ object TermuxCliAgentCommands {
         val d = "$"
         return """    # ===== [21] Groq AI Browser Agent (Persistent /tmp Memory, v7.0!) =====
     -a|--agent|ask|agent)
+        if [ "${d}cmd" != "agent" ]; then
+            for _tb_chk in "${d}@"; do
+                case "${d}_tb_chk" in
+                    -r|--root-agent|-ra)
+                        _tb_run_root_agent "${d}@"
+                        exit ${d}?
+                        ;;
+                esac
+            done
+        fi
         tb_agent_conf="${d}{TBROWSER_AGENT_CONF:-${d}{HOME:-/tmp}/.config/tbrowser/agent.env}"
         tb_agent_dir="${d}(dirname "${d}tb_agent_conf")"
         # Resolve writable tmp dir for persistent history (Kali /tmp -> Termux ${d}TMPDIR -> ${d}PREFIX/tmp -> ~/.cache)
@@ -519,7 +529,7 @@ TBHIST
         python3 - <<'TBAGENTPY'
 import datetime, json, os, re, shlex, subprocess, sys, urllib.error, urllib.request
 
-AGENT_META_SUBS = {"-a", "--agent", "agent", "ask"}
+AGENT_META_SUBS = {"-a", "--agent", "agent", "ask", "-r", "--root-agent", "-ra"}
 
 PRIVILEGED_SUBS = {
     "root-exec", "su-run", "root-dns-redirect", "root-hosts",

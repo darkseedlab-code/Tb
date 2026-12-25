@@ -8,7 +8,7 @@ object TermuxCliScriptGenerator {
 
     const val CLI_VERSION = "7.0.0"
 
-    private val AGENT_META_COMMANDS = setOf("-a", "--agent", "agent", "ask")
+    private val AGENT_META_COMMANDS = setOf("-a", "--agent", "agent", "ask", "-r", "--root-agent", "-ra")
 
     @Volatile
     private var cachedTopLevelCommands: Set<String>? = null
@@ -344,9 +344,9 @@ usage() {
     echo "[9] Headless Background Mode (Bina app UI open kiye):"
     echo "  headless <open|scroll|click|type|eval|async-eval|text|source|dom|element|elements|"
     echo "            cookies|screenshot|fast|bypass|structure|explore|fs|save|status|start|stop>"
-${TermuxCliUltraCommands.generateUltraUsageBlock()}${TermuxCliAgentCommands.generateAgentUsageBlock()}    echo "============================================================"
+${TermuxCliUltraCommands.generateUltraUsageBlock()}${TermuxCliAgentCommands.generateAgentUsageBlock()}${TermuxCliRootAgent.generateRootAgentUsageBlock()}    echo "============================================================"
 }
-
+${TermuxCliRootAgent.generateRootAgentHelperBlock()}
 cmd="${d}1"
 shift 2>/dev/null || true
 
@@ -2376,7 +2376,7 @@ TBCONF
         fi
         echo ""
         ;;
-${TermuxCliUltraCommands.generateUltraCaseBlock()}${TermuxCliAgentCommands.generateAgentCaseBlock()}    *)
+${TermuxCliUltraCommands.generateUltraCaseBlock()}${TermuxCliAgentCommands.generateAgentCaseBlock()}${TermuxCliRootAgent.generateRootAgentCaseBlock()}    *)
         echo "[!] Unknown command: '${d}cmd'. Run 'tbrowser commands' or 'tbrowser update'."
         usage
         exit 1
