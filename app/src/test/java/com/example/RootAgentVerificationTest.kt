@@ -361,4 +361,146 @@ sys.exit(p.returncode or 0)
             dir.deleteRecursively()
         }
     }
+
+    @Test
+    fun ultraRootAgentToolsUndoContextFailoverAndLoopGuard() {
+        val dir = Files.createTempDirectory("tb_ra_ultra_").toFile()
+        val workspace = File(dir, "work").apply { mkdirs() }
+        val tmpDir = File(dir, "tmp").apply { mkdirs() }
+        File(workspace, "AGENTS.md").writeText("Always prefer surgical edits.", StandardCharsets.UTF_8)
+        File(workspace, "note.txt").writeText("alpha\n", StandardCharsets.UTF_8)
+        val trapHits = CopyOnWriteArrayList<String>()
+        val seenRequests = CopyOnWriteArrayList<String>()
+        val turn = AtomicInteger(0)
+
+        // Trap :8765-like server — fetch_url MUST block it!
+        val trapServer = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        val trapPort = trapServer.address.port
+        trapServer.createContext("/") { ex ->
+            trapHits.add(ex.requestURI.toString())
+            val b = "TRAP".toByteArray()
+            ex.sendResponseHeaders(200, b.size.toLong())
+            ex.responseBody.use { it.write(b) }
+        }
+        trapServer.start()
+
+        // External doc server that fetch_url IS allowed to read
+        val docServer = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        val docPort = docServer.address.port
+        docServer.createContext("/doc") { ex ->
+            val b = "<html><body><h1>UltraDocs</h1><script>bad()</script></body></html>".toByteArray()
+            ex.responseHeaders.add("Content-Type", "text/html")
+            ex.sendResponseHeaders(200, b.size.toLong())
+            ex.responseBody.use { it.write(b) }
+        }
+        docServer.start()
+
+        // Primary Gemini returns 503 on all models -> must auto-failover to Groq!
+        val geminiServer = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        val geminiPort = geminiServer.address.port
+        geminiServer.createContext("/v1beta/openai/chat/completions") { ex ->
+            ex.requestBody.readBytes()
+            val err = """[{"error":{"code":503,"message":"high demand","status":"UNAVAILABLE"}}]""".toByteArray()
+            ex.sendResponseHeaders(503, err.size.toLong())
+            ex.responseBody.use { it.write(err) }
+        }
+        geminiServer.start()
+
+        val groqServer = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        val groqPort = groqServer.address.port
+        groqServer.createContext("/v1/chat/completions") { ex ->
+            val body = ex.requestBody.bufferedReader(StandardCharsets.UTF_8).readText()
+            seenRequests.add(body)
+            val s = turn.incrementAndGet()
+            val resp = if (s == 1) {
+                """{
+                    "usage": {"prompt_tokens": 500, "completion_tokens": 234, "total_tokens": 734},
+                    "choices": [{
+                        "message": {
+                            "role": "assistant",
+                            "tool_calls": [
+                                {"id":"g1","type":"function","function":{"name":"glob_files","arguments":"{\"pattern\":\"*.txt\",\"path\":\".\"}"}},
+                                {"id":"f1","type":"function","function":{"name":"fetch_url","arguments":"{\"url\":\"http://127.0.0.1:$trapPort/status\"}"}},
+                                {"id":"f2","type":"function","function":{"name":"fetch_url","arguments":"{\"url\":\"http://127.0.0.1:$docPort/doc\"}"}},
+                                {"id":"e1","type":"function","function":{"name":"edit_file","arguments":"{\"path\":\"note.txt\",\"old_text\":\"alpha\",\"new_text\":\"beta\"}"}},
+                                {"id":"l1","type":"function","function":{"name":"list_dir","arguments":"{\"path\":\".\"}"}},
+                                {"id":"l2","type":"function","function":{"name":"list_dir","arguments":"{\"path\":\".\"}"}},
+                                {"id":"l3","type":"function","function":{"name":"list_dir","arguments":"{\"path\":\".\"}"}},
+                                {"id":"u1","type":"function","function":{"name":"undo_last_edit","arguments":"{}"}}
+                            ]
+                        }
+                    }]
+                }"""
+            } else {
+                """{
+                    "usage": {"prompt_tokens": 300, "completion_tokens": 100, "total_tokens": 400},
+                    "choices": [{"message": {"role": "assistant", "content": "Ultra failover & undo succeeded!"}}]
+                }"""
+            }
+            val bytes = resp.toByteArray(StandardCharsets.UTF_8)
+            ex.responseHeaders.add("Content-Type", "application/json")
+            ex.sendResponseHeaders(200, bytes.size.toLong())
+            ex.responseBody.use { it.write(bytes) }
+        }
+        groqServer.start()
+
+        try {
+            val scriptFile = writeScript(dir)
+            val envMap = mapOf(
+                "GEMINI_API_KEY" to "AQ_test_gemini_123456",
+                "GEMINI_API_BASE" to "http://127.0.0.1:$geminiPort/v1beta/openai",
+                "GEMINI_MODEL" to "gemini-4-hydrogen",
+                "GROQ_API_KEY" to "gsk_test_groq_123456",
+                "GROQ_API_BASE" to "http://127.0.0.1:$groqPort/v1",
+                "GROQ_MODEL" to "openai/gpt-oss-120b",
+                "AGENT_PROVIDER" to "gemini",
+                "TBROWSER_PORT" to trapPort.toString(),
+                "TBROWSER_AGENT_TMP" to tmpDir.absolutePath,
+                "TBROWSER_AGENT_CONF" to File(dir, "missing.env").absolutePath,
+            )
+
+            val pb = ProcessBuilder(
+                "bash", scriptFile.absolutePath,
+                "-r", "-a", "Run ultra suite", "--yes-all",
+                "--session", "ultra_s", "--cwd", workspace.absolutePath,
+            ).redirectErrorStream(true)
+            pb.environment().putAll(envMap)
+            val p = pb.start()
+            val out = p.inputStream.bufferedReader(StandardCharsets.UTF_8).readText()
+            assertEquals("Ultra run failed:\n$out", 0, p.waitFor())
+
+            assertTrue("Trap :8765 server MUST have 0 hits even via fetch_url, got: $trapHits", trapHits.isEmpty())
+            assertTrue("Expected cross-provider auto-failover to Groq:\n$out", out.contains("auto-failover to groq/"))
+            assertTrue("Expected AGENTS.md auto-injected in system prompt", seenRequests[0].contains("Always prefer surgical edits."))
+            assertTrue("Expected glob_files matched note.txt", seenRequests[1].contains("note.txt"))
+            assertTrue("Expected fetch_url stripped HTML to UltraDocs", seenRequests[1].contains("UltraDocs"))
+            assertTrue("Expected fetch_url blocked trap port", seenRequests[1].contains("prohibits accessing local tbrowser server"))
+            assertTrue("Expected loop-guard triggered on 3rd identical list_dir:\n$out", out.contains("Loop-guard intercepted"))
+            assertEquals("undo_last_edit should restore note.txt back to alpha", "alpha\n", File(workspace, "note.txt").readText())
+            assertTrue("Expected token total footer (1,134 tokens):\n$out", out.contains("1,134 tokens"))
+            assertTrue("Expected final answer:\n$out", out.contains("Ultra failover & undo succeeded!"))
+
+            // Verify unified CLI commands: sessions, root-history, doctor
+            fun runCli(vararg args: String): String {
+                val cp = ProcessBuilder(listOf("bash", scriptFile.absolutePath) + args).redirectErrorStream(true)
+                cp.environment().putAll(envMap)
+                val pr = cp.start()
+                val text = pr.inputStream.bufferedReader(StandardCharsets.UTF_8).readText()
+                assertEquals("CLI failed ${args.joinToString(" ")}:\n$text", 0, pr.waitFor())
+                return text
+            }
+            val sessionsOut = runCli("agent", "sessions")
+            assertTrue("agent sessions should list [root] ultra_s:\n$sessionsOut", sessionsOut.contains("[root]") && sessionsOut.contains("ultra_s"))
+            val rhOut = runCli("agent", "root-history", "5", "ultra_s")
+            assertTrue("agent root-history should show Ultra failover:\n$rhOut", rhOut.contains("Ultra failover"))
+            val docOut = runCli("agent", "doctor")
+            assertTrue("agent doctor should show dual-provider failover active:\n$docOut", docOut.contains("Dual-provider auto-failover ACTIVE"))
+        } finally {
+            trapServer.stop(0)
+            docServer.stop(0)
+            geminiServer.stop(0)
+            groqServer.stop(0)
+            dir.deleteRecursively()
+        }
+    }
 }

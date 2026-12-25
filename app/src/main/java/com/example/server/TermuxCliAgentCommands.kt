@@ -23,9 +23,11 @@ object TermuxCliAgentCommands {
     echo "  agent config [key] [model]        Configure Groq API key & default model"
     echo "  agent model <model_id> | models   Set model or list live models (models [gemini|groq])"
     echo "  agent status [session]            Show provider, models, tmp history path & masked keys"
-    echo "  agent history [n] [session]       View saved command prompt & action history from tmp"
-    echo "  agent sessions | agent clear [s]  List or clear persistent agent sessions in tmp"
-    echo "  agent doctor                      Check python3, curl, tmp dir, API keys & :8765 server"
+    echo "  agent history [n] [session]       View saved browser agent history from tmp"
+    echo "  agent root-history [n] [session]  View saved OpenCode root agent history from tmp"
+    echo "  agent undo [session]              Revert last OpenCode root agent file edit checkpoint"
+    echo "  agent sessions | agent clear [s]  List or clear browser + root sessions (clear root|all|<s)"
+    echo "  agent doctor                      Check python3, bash, su, git, keys & :8765 server"
 """
 
     fun generateAgentCaseBlock(): String {
@@ -374,8 +376,78 @@ TBHIST
                     fi
                     exit 0
                     ;;
+                root-history|rhistory|rh|root-log)
+                    n_lim="${d}{1:-20}"
+                    s_name="${d}{2:-${d}{TBROWSER_ROOT_AGENT_SESSION:-${d}{TBROWSER_AGENT_SESSION:-default}}}"
+                    case "${d}n_lim" in
+                        *[!0-9]*) s_name="${d}n_lim"; n_lim=20 ;;
+                    esac
+                    s_safe=${d}(printf '%s' "${d}s_name" | tr -c 'A-Za-z0-9._-' '_' | cut -c1-48)
+                    h_file="${d}_tb_agent_tmp/tbrowser_root_agent_history_${d}s_safe.json"
+                    if [ ! -f "${d}h_file" ]; then
+                        echo "[i] No saved root agent history yet for session '${d}s_safe' (${d}h_file)."
+                        exit 0
+                    fi
+                    if command -v python3 >/dev/null 2>&1; then
+                        python3 - "${d}h_file" "${d}n_lim" <<'TBRHIST'
+import json, sys
+path, lim = sys.argv[1], max(1, int(sys.argv[2]))
+data = json.load(open(path, encoding="utf-8"))
+msgs = data.get("messages", [])
+print(f"=== Root Agent Session '{data.get('session','default')}' ({len(msgs)} saved msgs) ===")
+print(f"File: {path}")
+if data.get("summary"):
+    print(f"[Memory Summary] {data['summary'][:600]}")
+print("")
+for m in msgs[-lim:]:
+    role = m.get("role", "?").upper()
+    ts = m.get("ts", "")
+    txt = str(m.get("content", "")).strip()
+    print(f"[{ts}] {role}: {txt}")
+    print("-" * 50)
+TBRHIST
+                    else
+                        cat "${d}h_file"
+                    fi
+                    exit 0
+                    ;;
+                undo|revert)
+                    s_name="${d}{1:-${d}{TBROWSER_ROOT_AGENT_SESSION:-${d}{TBROWSER_AGENT_SESSION:-default}}}"
+                    s_safe=${d}(printf '%s' "${d}s_name" | tr -c 'A-Za-z0-9._-' '_' | cut -c1-48)
+                    idx_file="${d}_tb_agent_tmp/tbrowser_root_backups_${d}s_safe.json"
+                    if [ ! -f "${d}idx_file" ]; then
+                        echo "[i] No saved OpenCode edit checkpoints for session '${d}s_safe'."
+                        exit 0
+                    fi
+                    python3 - "${d}idx_file" <<'TBUNDO'
+import json, os, sys
+idx_path = sys.argv[1]
+items = json.load(open(idx_path, encoding="utf-8"))
+if not items:
+    print("[i] Backup stack is empty — nothing to undo.")
+    sys.exit(0)
+entry = items.pop()
+target = str(entry.get("path") or "")
+if entry.get("existed"):
+    os.makedirs(os.path.dirname(target) or ".", exist_ok=True)
+    with open(target, "w", encoding="utf-8") as f:
+        f.write(str(entry.get("content") or ""))
+    print(f"[✓] Restored {target} (saved {entry.get('ts', '')})")
+elif os.path.exists(target):
+    os.remove(target)
+    print(f"[✓] Removed newly created file {target}")
+else:
+    print(f"[i] Already removed: {target}")
+tmp_f = idx_path + ".tmp"
+fd = os.open(tmp_f, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+with os.fdopen(fd, "w", encoding="utf-8") as f:
+    json.dump(items, f, ensure_ascii=False)
+os.replace(tmp_f, idx_path)
+TBUNDO
+                    exit 0
+                    ;;
                 sessions|list)
-                    echo "=== Saved Groq Agent Sessions in ${d}_tb_agent_tmp ==="
+                    echo "=== Saved AI Agent Sessions (Browser + Root OpenCode) in ${d}_tb_agent_tmp ==="
                     found=0
                     for sf in ${d}(find "${d}_tb_agent_tmp" -maxdepth 1 -name "tbrowser_agent_history_*.json" -type f 2>/dev/null | sort); do
                         found=1
@@ -383,7 +455,15 @@ TBHIST
                         sn="${d}{bn#tbrowser_agent_history_}"
                         sn="${d}{sn%.json}"
                         sz=${d}(wc -c < "${d}sf" 2>/dev/null || echo 0)
-                        echo "  • ${d}sn  (${d}sz bytes)  -> ${d}sf"
+                        echo "  • [browser] ${d}sn  (${d}sz bytes)  -> ${d}sf"
+                    done
+                    for sf in ${d}(find "${d}_tb_agent_tmp" -maxdepth 1 -name "tbrowser_root_agent_history_*.json" -type f 2>/dev/null | sort); do
+                        found=1
+                        bn=${d}(basename "${d}sf")
+                        sn="${d}{bn#tbrowser_root_agent_history_}"
+                        sn="${d}{sn%.json}"
+                        sz=${d}(wc -c < "${d}sf" 2>/dev/null || echo 0)
+                        echo "  • [root]    ${d}sn  (${d}sz bytes)  -> ${d}sf"
                     done
                     [ "${d}found" -eq 0 ] && echo "  (no saved sessions yet)"
                     exit 0
@@ -391,8 +471,13 @@ TBHIST
                 clear|reset|clean)
                     s_name="${d}{1:-${d}{TBROWSER_AGENT_SESSION:-default}}"
                     if [ "${d}s_name" = "all" ]; then
-                        find "${d}_tb_agent_tmp" -maxdepth 1 -name "tbrowser_agent_*" -type f -delete 2>/dev/null || true
-                        echo "[✓] Cleared ALL agent tmp histories in ${d}_tb_agent_tmp"
+                        find "${d}_tb_agent_tmp" -maxdepth 1 \( -name "tbrowser_agent_*" -o -name "tbrowser_root_agent_*" -o -name "tbrowser_root_backups_*" \) -type f -delete 2>/dev/null || true
+                        echo "[✓] Cleared ALL browser + root agent tmp histories in ${d}_tb_agent_tmp"
+                    elif [ "${d}s_name" = "root" ]; then
+                        r_name="${d}{2:-${d}{TBROWSER_ROOT_AGENT_SESSION:-${d}{TBROWSER_AGENT_SESSION:-default}}}"
+                        r_safe=${d}(printf '%s' "${d}r_name" | tr -c 'A-Za-z0-9._-' '_' | cut -c1-48)
+                        rm -f "${d}_tb_agent_tmp/tbrowser_root_agent_history_${d}r_safe.json" "${d}_tb_agent_tmp/tbrowser_root_agent_prompts_${d}r_safe.log" "${d}_tb_agent_tmp/tbrowser_root_backups_${d}r_safe.json"
+                        echo "[✓] Cleared root agent history & checkpoints for session '${d}r_safe'"
                     else
                         s_safe=${d}(printf '%s' "${d}s_name" | tr -c 'A-Za-z0-9._-' '_' | cut -c1-48)
                         rm -f "${d}_tb_agent_tmp/tbrowser_agent_history_${d}s_safe.json" "${d}_tb_agent_tmp/tbrowser_agent_prompts_${d}s_safe.log"
@@ -401,25 +486,34 @@ TBHIST
                     exit 0
                     ;;
                 doctor|check)
-                    echo "=== tbrowser AI Agent Doctor (Groq + Gemini) ==="
+                    echo "=== tbrowser AI Agent Doctor (Groq + Gemini + Root OpenCode) ==="
                     echo "  Python3     : ${d}(command -v python3 2>/dev/null || echo 'MISSING (run pkg install python / apt install python3)')"
+                    echo "  bash        : ${d}(command -v bash 2>/dev/null || echo 'missing (will fallback to /bin/sh)')"
+                    echo "  su (root)   : ${d}(command -v su 2>/dev/null || echo 'not found (non-rooted or su not in PATH)')"
+                    echo "  git         : ${d}(command -v git 2>/dev/null || echo 'not found')"
                     echo "  curl        : ${d}REAL_CURL"
                     echo "  Tmp Dir     : ${d}_tb_agent_tmp (writable: ${d}([ -w "${d}_tb_agent_tmp" ] && echo yes || echo NO))"
                     echo "  Config File : ${d}tb_agent_conf (exists: ${d}([ -f "${d}tb_agent_conf" ] && echo yes || echo no))"
                     echo "  Provider    : ${d}(_tb_resolve_provider "" "")"
                     echo "  Groq Key    : ${d}(_tb_mask_key "${d}GROQ_API_KEY") | model: ${d}{GROQ_MODEL:-openai/gpt-oss-120b}"
                     echo "  Gemini Key  : ${d}(_tb_mask_key "${d}GEMINI_API_KEY") | model: ${d}{GEMINI_MODEL:-gemini-4-hydrogen}"
-                    if "${d}REAL_CURL" -s --connect-timeout 2 "${d}BASE/status" >/dev/null 2>&1; then
-                        echo "  tbrowser    : ✅ Reachable (${d}BASE)"
+                    if [ -n "${d}GROQ_API_KEY" ] && [ -n "${d}GEMINI_API_KEY" ]; then
+                        echo "  Failover    : ✅ Dual-provider auto-failover ACTIVE (Groq <-> Gemini)"
                     else
-                        echo "  tbrowser    : ❌ Not reachable (${d}BASE — open Termux Browser app)"
+                        echo "  Failover    : [i] Single provider configured (add both keys for auto-failover)"
+                    fi
+                    if "${d}REAL_CURL" -s --connect-timeout 2 "${d}BASE/status" >/dev/null 2>&1; then
+                        echo "  tbrowser    : ✅ Reachable (${d}BASE) [not used in -r mode!]"
+                    else
+                        echo "  tbrowser    : ❌ Not reachable (${d}BASE — open Termux Browser app for -a; -r works offline!)"
                     fi
                     exit 0
                     ;;
                 help|-h|--help)
                     echo "Usage:"
                     echo "  tbrowser -a \"<prompt>\" [--provider gemini|groq|--gemini|--groq] [--session <name>] [--model <id>] [--steps <n>] [--yes] [--yes-all] [--no-exec] [--new]"
-                    echo "  tbrowser agent <key|gemini-key|provider|config|model|models|status|history|sessions|clear|doctor>"
+                    echo "  tbrowser -r -a \"<prompt>\" --yes-all  (standalone OpenCode root agent, 0% tbrowser!)"
+                    echo "  tbrowser agent <key|gemini-key|provider|config|model|models|status|history|root-history|undo|sessions|clear|doctor>"
                     exit 0
                     ;;
                 *)
@@ -463,10 +557,18 @@ TBHIST
             tb_ag_key="${d}GEMINI_API_KEY"
             tb_ag_base="${d}{GEMINI_API_BASE:-https://generativelanguage.googleapis.com/v1beta/openai}"
             tb_ag_model="${d}{tb_ag_model_override:-${d}{GEMINI_MODEL:-gemini-4-hydrogen}}"
+            tb_ag_alt_prov="groq"
+            tb_ag_alt_key="${d}GROQ_API_KEY"
+            tb_ag_alt_base="${d}{GROQ_API_BASE:-https://api.groq.com/openai/v1}"
+            tb_ag_alt_model="${d}{GROQ_MODEL:-openai/gpt-oss-120b}"
         else
             tb_ag_key="${d}GROQ_API_KEY"
             tb_ag_base="${d}{GROQ_API_BASE:-https://api.groq.com/openai/v1}"
             tb_ag_model="${d}{tb_ag_model_override:-${d}{GROQ_MODEL:-openai/gpt-oss-120b}}"
+            tb_ag_alt_prov="gemini"
+            tb_ag_alt_key="${d}GEMINI_API_KEY"
+            tb_ag_alt_base="${d}{GEMINI_API_BASE:-https://generativelanguage.googleapis.com/v1beta/openai}"
+            tb_ag_alt_model="${d}{GEMINI_MODEL:-gemini-4-hydrogen}"
         fi
         tb_ag_prompt="${d}{tb_ag_prompt_parts[*]}"
         if [ -z "${d}tb_ag_prompt" ]; then
@@ -518,6 +620,10 @@ TBHIST
         TB_AG_API_KEY="${d}tb_ag_key" \
         TB_AG_MODEL="${d}tb_ag_model" \
         TB_AG_BASE="${d}tb_ag_base" \
+        TB_AG_ALT_PROVIDER="${d}tb_ag_alt_prov" \
+        TB_AG_ALT_API_KEY="${d}tb_ag_alt_key" \
+        TB_AG_ALT_MODEL="${d}tb_ag_alt_model" \
+        TB_AG_ALT_BASE="${d}tb_ag_alt_base" \
         TB_AG_TMP="${d}_tb_agent_tmp" \
         TB_AG_STEPS="${d}tb_ag_steps" \
         TB_AG_YES="${d}tb_ag_yes" \
@@ -821,18 +927,19 @@ def call_llm(api_base, api_key, model, messages, provider="groq"):
         "tool_choice": "auto",
         "temperature": 0.2,
     }
-    req = urllib.request.Request(
-        url,
-        data=json.dumps(payload).encode("utf-8"),
-        headers={
-            "Authorization": f"Bearer {api_key}",
-            "Content-Type": "application/json",
-            "User-Agent": "tbrowser-agent/7.0",
-        },
-        method="POST",
-    )
+    body_bytes = json.dumps(payload).encode("utf-8")
     import time
     for attempt in range(4):
+        req = urllib.request.Request(
+            url,
+            data=body_bytes,
+            headers={
+                "Authorization": f"Bearer {api_key}",
+                "Content-Type": "application/json",
+                "User-Agent": "tbrowser-agent/8.0",
+            },
+            method="POST",
+        )
         try:
             with urllib.request.urlopen(req, timeout=60) as resp:
                 return json.loads(resp.read().decode("utf-8"))
@@ -848,6 +955,12 @@ def call_llm(api_base, api_key, model, messages, provider="groq"):
                 time.sleep(wait_s)
                 continue
             raise RuntimeError(f"{label} API HTTP {e.code}: {err_body}")
+        except (urllib.error.URLError, TimeoutError, ConnectionResetError) as e:
+            if attempt < 2:
+                print(f"  [i] {label} transient network error — retrying ({attempt + 1}/2)...", flush=True)
+                time.sleep(1.5)
+                continue
+            raise RuntimeError(f"{label} API error: {e}")
         except Exception as e:
             raise RuntimeError(f"{label} API error: {e}")
 
@@ -923,23 +1036,35 @@ def main():
     print(f"🤖 [tbrowser-agent] provider={provider} | model={model} | session={session} | memory={len(prior_msgs)} msgs | tools={len(known_subs) or 'all'}")
     print(f"💾 History: {hist_path}")
 
+    alt_provider = os.environ.get("TB_AG_ALT_PROVIDER", "").strip().lower()
+    alt_api_key = os.environ.get("TB_AG_ALT_API_KEY", "").strip()
+    alt_model = os.environ.get("TB_AG_ALT_MODEL", "").strip()
+    alt_base = os.environ.get("TB_AG_ALT_BASE", "").strip()
+    alt_switched = False
     executed_digest = []
     failed_models = set()
     final_answer = ""
     aborted = False
+    turn_tokens = 0
+    steps_used = 0
+    last_cmd_sig = ""
+    dup_cmd_count = 0
+    import time as _t_mod
+    t_start = _t_mod.time()
 
     def next_alt_model(cur_model, is_overload=False):
         prio = GEMINI_FALLBACK_PRIORITY if provider == "gemini" else MODEL_FALLBACK_PRIORITY
         if is_overload:
             for cand in prio:
-                if cand != cur_model and cand not in failed_models:
+                if cand != cur_model and (provider, cand) not in failed_models:
                     return cand
-        avail = [m for m in fetch_available_models(api_base, api_key) if m not in failed_models]
+        avail = [m for m in fetch_available_models(api_base, api_key) if (provider, m) not in failed_models]
         return pick_fallback_model(avail, cur_model, provider=provider)
 
     for step in range(1, max_steps + 1):
+        steps_used = step
         resp = None
-        for _fb_try in range(3):
+        for _fb_try in range(5):
             try:
                 resp = call_llm(api_base, api_key, model, active_msgs, provider=provider)
                 break
@@ -947,14 +1072,21 @@ def main():
                 err_s = str(e)
                 is_missing = ("HTTP 404" in err_s or "model_not_found" in err_s)
                 is_overload = ("HTTP 503" in err_s or "HTTP 504" in err_s or "UNAVAILABLE" in err_s or "high demand" in err_s.lower())
+                is_rate = ("HTTP 429" in err_s or "rate_limit" in err_s.lower())
                 if is_missing or is_overload:
-                    failed_models.add(model)
+                    failed_models.add((provider, model))
                     alt = next_alt_model(model, is_overload=is_overload)
-                    if alt and alt not in failed_models:
+                    if alt and (provider, alt) not in failed_models:
                         why = "overloaded (503/504)" if is_overload else "unavailable (404)"
                         print(f"  [i] Model '{model}' {why} — auto-switching to '{alt}' (save: tbrowser agent model {alt})", flush=True)
                         model = alt
                         continue
+                if (is_missing or is_overload or is_rate) and not alt_switched and alt_api_key and alt_provider:
+                    old_lbl = f"{provider}/{model}"
+                    provider, api_key, model, api_base = alt_provider, alt_api_key, alt_model, alt_base
+                    alt_switched = True
+                    print(f"  [i] Provider '{old_lbl}' exhausted — auto-failover to {provider}/{model}!", flush=True)
+                    continue
                 print(f"[!] {err_s}", file=sys.stderr)
                 if executed_digest:
                     partial = f"Stopped early ({err_s[:160]}).\n[Commands this turn: " + " ; ".join(executed_digest) + "]"
@@ -965,8 +1097,12 @@ def main():
                 append_log(log_path, "ERROR", err_s)
                 sys.exit(1)
         if resp is None:
-            print("[!] All fallback models failed.", file=sys.stderr)
+            print("[!] All fallback models & providers failed.", file=sys.stderr)
             sys.exit(1)
+
+        usage = resp.get("usage") or {}
+        if isinstance(usage, dict):
+            turn_tokens += int(usage.get("total_tokens") or 0)
 
         choices = resp.get("choices") or []
         if not choices:
@@ -1004,6 +1140,15 @@ def main():
 
             raw_cmd = str(args.get("command", "")).strip()
             reason = str(args.get("reason", "")).strip()
+            if raw_cmd == last_cmd_sig:
+                dup_cmd_count += 1
+            else:
+                last_cmd_sig = raw_cmd
+                dup_cmd_count = 1
+            if dup_cmd_count >= 3:
+                print(f"  [i] Loop-guard intercepted duplicate command: {raw_cmd}")
+                active_msgs.append({"role": "tool", "tool_call_id": tc_id, "content": "LOOP_GUARD: identical command repeated 3 times. Pick a different command or summarize."})
+                continue
             ok, tokens, norm_cmd, err, is_priv = validate_cmd(raw_cmd, known_subs)
 
             print("")
@@ -1072,12 +1217,16 @@ def main():
     else:
         final_answer = f"Reached max steps ({max_steps}). Run a follow-up 'tbrowser -a \"continue\"' to proceed from saved tmp memory."
 
+    elapsed = _t_mod.time() - t_start
+    tok_part = f" | {turn_tokens:,} tokens" if turn_tokens > 0 else ""
     print("")
     print("============================================================")
     if final_answer:
         print(final_answer)
     elif aborted:
         print("Agent stopped by user. Progress saved in tmp history.")
+    print(f"────────────────────────────────────────────────────────────")
+    print(f"✓ {elapsed:.1f}s | {steps_used} step(s){tok_part} | {provider}/{model}")
     print("============================================================")
 
     persisted_assistant = final_answer or "Stopped by user."

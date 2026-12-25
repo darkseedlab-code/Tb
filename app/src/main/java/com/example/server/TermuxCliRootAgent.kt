@@ -1,30 +1,36 @@
 package com.example.server
 
 /**
- * Standalone OpenCode-style Root & Phone AI Agent (`tbrowser -r -a "<prompt>" --yes-all`).
+ * Standalone OpenCode-style Root & Phone AI Agent ULTRA (`tbrowser -r -a "<prompt>" --yes-all`).
  *
- * Guarantees:
- * - 0% tbrowser server/CLI usage: never calls ensure_server, never hits :8765, never exposes run_tbrowser.
+ * Ultra Features:
+ * - 0% tbrowser server/CLI usage: never calls ensure_server, never hits :8765 (blocked in fetch_url too!).
  * - Exact ANSI colors: Bright White for AI thinking/output, Bright Green for normal commands,
- *   Bright Red for root commands (and escalated su/sudo/doas inside run_shell).
+ *   Bright Red for root commands (and escalated su/sudo/doas/magisk su inside run_shell).
  * - Mandatory interactive [y/N/q] confirmation before EVERY root command, even with --yes-all.
  * - Brick-protection guardrails block catastrophic commands unconditionally.
- * - Separate persistent /tmp session memory, reuses ~/.config/tbrowser/agent.env (Groq + Gemini).
+ * - 10 OpenCode tools: run_shell, run_root, read_file, write_file, edit_file (diff), list_dir,
+ *   search_files, glob_files, fetch_url, undo_last_edit (automatic checkpoint backups!).
+ * - Interactive REPL mode when launched with no prompt (`tbrowser -r` or `--repl`) with /commands.
+ * - Auto project context (AGENTS.md/CLAUDE.md/.opencode.md + git status), loop-guard,
+ *   cross-provider auto-failover (Gemini <-> Groq), token/latency metrics, chmod 600 /tmp history.
  */
 object TermuxCliRootAgent {
 
     fun generateRootAgentUsageBlock(): String = """    echo ""
-    echo "[22] Standalone OpenCode Root Agent (0% tbrowser, Per-Command Root y/n!):"
+    echo "[22] Standalone OpenCode Root Agent ULTRA (0% tbrowser, Per-Command Root y/n!):"
     echo "  -r -a \"<prompt>\" [opts]           OpenCode-style shell/file/root AI agent (NO :8765 server!)"
-    echo "  --root-agent \"<prompt>\" [opts]    Same standalone mode (also supports: -ra \"<prompt>\")"
+    echo "  -r | --root-agent | -ra           No prompt -> interactive OpenCode REPL (/help /undo /model /cd)"
     echo "      Colors: White=AI thinking/output | Green=normal commands | Red=ROOT commands (y/n!)"
-    echo "      Tools : run_shell, run_root, read_file, write_file, edit_file (diff), list_dir, search_files"
+    echo "      Tools : run_shell, run_root, read_file, write_file, edit_file (diff), list_dir,"
+    echo "              search_files, glob_files, fetch_url, undo_last_edit (auto checkpoints!)"
     echo "      --yes-all | --yes | -y        Auto-run non-root tools; ROOT STILL asks [y/N/q] EVERY time!"
     echo "      --provider <gemini|groq>      Pick AI provider (or shorthand: --gemini | --groq)"
     echo "      --model <model_id>            Model override (gemini-4-hydrogen | openai/gpt-oss-120b)"
     echo "      --session <name>              Separate /tmp memory workspace (default: default)"
     echo "      --cwd <dir>                   Working directory for OpenCode file/shell tools"
-    echo "      --steps <n>                   Max agent steps (default: 12, max: 30)"
+    echo "      --steps <n>                   Max agent steps (default: 14, max: 30)"
+    echo "      --repl                        Force interactive chat REPL mode"
     echo "      --no-exec | --plan            Preview actions & diffs without executing"
     echo "      --new | --fresh               Reset root agent /tmp session memory"
 """
@@ -32,7 +38,7 @@ object TermuxCliRootAgent {
     fun generateRootAgentHelperBlock(): String {
         val d = "$"
         return """
-# ===== Standalone OpenCode Root Agent Helper (0% tbrowser server) =====
+# ===== Standalone OpenCode Root Agent ULTRA Helper (0% tbrowser server) =====
 _tb_run_root_agent() {
     local _ra_conf="${d}{TBROWSER_AGENT_CONF:-${d}{HOME:-/tmp}/.config/tbrowser/agent.env}"
     local _ra_tmp=""
@@ -106,10 +112,11 @@ _tb_run_root_agent() {
     local _ra_session="${d}{TBROWSER_ROOT_AGENT_SESSION:-${d}{TBROWSER_AGENT_SESSION:-default}}"
     local _ra_model_override=""
     local _ra_provider_req=""
-    local _ra_steps="12"
+    local _ra_steps="14"
     local _ra_yes="0"
     local _ra_noexec="0"
     local _ra_new="0"
+    local _ra_repl="0"
     local _ra_cwd="${d}PWD"
     local _ra_prompt_parts=()
 
@@ -131,6 +138,7 @@ _tb_run_root_agent() {
             --yes|-y|--yes-all|--allow-privileged) _ra_yes="1"; shift ;;
             --no-exec|--plan) _ra_noexec="1"; shift ;;
             --new|--fresh) _ra_new="1"; shift ;;
+            --repl|--chat) _ra_repl="1"; shift ;;
             --)
                 shift
                 while [ ${d}# -gt 0 ]; do
@@ -157,27 +165,40 @@ _tb_run_root_agent() {
     esac
 
     local _ra_key="" _ra_model="" _ra_base=""
+    local _ra_alt_prov="" _ra_alt_key="" _ra_alt_model="" _ra_alt_base=""
     if [ "${d}_ra_provider" = "gemini" ]; then
         _ra_key="${d}GEMINI_API_KEY"
         _ra_model="${d}{_ra_model_override:-${d}{GEMINI_MODEL:-gemini-4-hydrogen}}"
         _ra_base="${d}{GEMINI_API_BASE:-https://generativelanguage.googleapis.com/v1beta/openai}"
+        _ra_alt_prov="groq"
+        _ra_alt_key="${d}GROQ_API_KEY"
+        _ra_alt_model="${d}{GROQ_MODEL:-openai/gpt-oss-120b}"
+        _ra_alt_base="${d}{GROQ_API_BASE:-https://api.groq.com/openai/v1}"
     else
         _ra_key="${d}GROQ_API_KEY"
         _ra_model="${d}{_ra_model_override:-${d}{GROQ_MODEL:-openai/gpt-oss-120b}}"
         _ra_base="${d}{GROQ_API_BASE:-https://api.groq.com/openai/v1}"
+        _ra_alt_prov="gemini"
+        _ra_alt_key="${d}GEMINI_API_KEY"
+        _ra_alt_model="${d}{GEMINI_MODEL:-gemini-4-hydrogen}"
+        _ra_alt_base="${d}{GEMINI_API_BASE:-https://generativelanguage.googleapis.com/v1beta/openai}"
     fi
 
     local _ra_prompt="${d}{_ra_prompt_parts[*]}"
-    if [ -z "${d}_ra_prompt" ]; then
-        echo "Usage: tbrowser -r -a \"<prompt>\" [--yes-all] [--provider gemini|groq] [--model <id>] [--session <name>] [--cwd <dir>] [--steps <n>] [--no-exec] [--new]"
-        return 1
-    fi
-
     if [ -z "${d}_ra_key" ]; then
-        echo "[!] No API key configured for provider '${d}_ra_provider'."
-        echo "    Save Gemini key: tbrowser agent gemini-key <KEY>"
-        echo "    Save Groq key  : tbrowser agent key <gsk_...>"
-        return 1
+        # Smart fallback if only the alternate provider key is saved
+        if [ -n "${d}_ra_alt_key" ]; then
+            _ra_provider="${d}_ra_alt_prov"
+            _ra_key="${d}_ra_alt_key"
+            _ra_model="${d}{_ra_model_override:-${d}_ra_alt_model}"
+            _ra_base="${d}_ra_alt_base"
+            _ra_alt_key=""
+        else
+            echo "[!] No API key configured for provider '${d}_ra_provider'."
+            echo "    Save Gemini key: tbrowser agent gemini-key <KEY>"
+            echo "    Save Groq key  : tbrowser agent key <gsk_...>"
+            return 1
+        fi
     fi
 
     TB_RA_PROMPT="${d}_ra_prompt" \
@@ -186,14 +207,20 @@ _tb_run_root_agent() {
     TB_RA_API_KEY="${d}_ra_key" \
     TB_RA_MODEL="${d}_ra_model" \
     TB_RA_BASE="${d}_ra_base" \
+    TB_RA_ALT_PROVIDER="${d}_ra_alt_prov" \
+    TB_RA_ALT_API_KEY="${d}_ra_alt_key" \
+    TB_RA_ALT_MODEL="${d}_ra_alt_model" \
+    TB_RA_ALT_BASE="${d}_ra_alt_base" \
     TB_RA_TMP="${d}_ra_tmp" \
     TB_RA_CWD="${d}_ra_cwd" \
     TB_RA_STEPS="${d}_ra_steps" \
     TB_RA_YES="${d}_ra_yes" \
     TB_RA_NOEXEC="${d}_ra_noexec" \
     TB_RA_NEW="${d}_ra_new" \
+    TB_RA_REPL="${d}_ra_repl" \
+    TB_RA_BLOCKED_PORT="${d}{PORT:-8765}" \
     python3 -c 'import os; exec(compile(os.fdopen(3, "r", encoding="utf-8").read(), "<tbrowser-root-agent>", "exec"))' 3<<'TBROOTAGENTPY'
-import datetime, difflib, json, os, re, shutil, subprocess, sys, time, urllib.error, urllib.request
+import datetime, difflib, fnmatch, json, os, re, shutil, subprocess, sys, time, urllib.error, urllib.parse, urllib.request
 
 NO_COLOR = os.environ.get("NO_COLOR", "") == "1"
 
@@ -210,6 +237,7 @@ def red(text): return c("91", text)
 def red_bold(text): return c("1;91", text)
 def dim(text): return c("90", text)
 def cyan(text): return c("96", text)
+def yellow(text): return c("93", text)
 
 DESTRUCTIVE_RE = [
     re.compile(r"\brm\s+-[a-zA-Z]*r[a-zA-Z]*f[a-zA-Z]*\s+(/(\s|\Z)|/\*|\*\Z|/system\b|/vendor\b|/data(\s|/|\Z)|/boot\b|/recovery\b|/persist\b)"),
@@ -243,26 +271,32 @@ GEMINI_FALLBACK_PRIORITY = [
     "gemini-3.8-flash",
 ]
 
-MAX_HISTORY = 40
-MAX_TOOL_OUT_CHARS = 3500
-MAX_FILE_READ_CHARS = 12000
-MAX_SEARCH_HITS = 80
-SKIP_DIRS = {".git", "node_modules", "__pycache__", ".gradle", "build", ".venv", "venv"}
+MAX_HISTORY = 48
+MAX_TOOL_OUT_CHARS = 3800
+MAX_FILE_READ_CHARS = 14000
+MAX_SEARCH_HITS = 100
+MAX_GLOB_HITS = 200
+MAX_BACKUPS = 25
+SKIP_DIRS = {".git", "node_modules", "__pycache__", ".gradle", "build", ".venv", "venv", ".idea"}
+CONTEXT_FILES = ("AGENTS.md", "CLAUDE.md", ".opencode.md")
 
 SYSTEM_PROMPT = (
-    "You are OpenCode Root Agent — a sharp, autonomous standalone coding & Android system assistant running directly on the user's device.\n"
+    "You are OpenCode Root Agent ULTRA — a senior autonomous coding & Android system engineer running directly on the user's device.\n"
     "You have ZERO browser tools and must NEVER invoke tbrowser or port 8765.\n"
     "Available tools:\n"
-    "- run_shell: Run normal non-root shell commands (files, git, python, pkg, curl, diagnostics).\n"
-    "- run_root: Run a rooted command via su -c (user ALWAYS approves [y/N/q] individually before EVERY execution!).\n"
-    "- read_file: Read a file with line numbers (supports start_line, end_line).\n"
-    "- write_file: Create or overwrite a file cleanly.\n"
-    "- edit_file: Apply a surgical exact-match replacement and show a unified diff.\n"
-    "- list_dir: List files and directories with sizes.\n"
-    "- search_files: Search files by regex/text pattern (skips binary/build dirs).\n"
-    "Workflow: Explore -> Read -> Think -> Act minimally -> Verify -> Summarize concisely.\n"
-    "Safety: Never put su/sudo/doas inside run_shell; always call run_root so the user sees it in red and approves y/n.\n"
-    "Be direct, accurate, and grounded strictly in tool output."
+    "- run_shell: Normal non-root shell commands (files, git, python, pkg, diagnostics).\n"
+    "- run_root: Rooted command via su -c (user ALWAYS approves [y/N/q] individually before EVERY execution!).\n"
+    "- read_file: Read text file with line numbers (supports start_line, end_line).\n"
+    "- write_file: Create or overwrite file (automatic checkpoint saved for undo_last_edit).\n"
+    "- edit_file: Surgical exact-match replacement with colored unified diff (auto checkpoint saved).\n"
+    "- list_dir: List directory entries with types and sizes.\n"
+    "- search_files: Recursive regex/text search (skips binary/build dirs).\n"
+    "- glob_files: Find files by wildcard glob pattern (e.g. '**/*.kt', '*.py').\n"
+    "- fetch_url: Lightweight HTTP GET/HEAD reader for docs/APIs (port 8765 blocked).\n"
+    "- undo_last_edit: Restore the most recent file write/edit checkpoint.\n"
+    "Workflow: Map with glob/list/search -> Read targeted lines -> Think clearly -> Edit surgically -> Verify -> Report concisely.\n"
+    "Safety: Never hide su/sudo/doas inside run_shell; always use run_root so the user sees it in red and approves y/n.\n"
+    "Never loop on identical failing tool calls; adapt immediately. Ground every claim strictly in tool output."
 )
 
 TOOLS = [
@@ -316,7 +350,7 @@ TOOLS = [
         "type": "function",
         "function": {
             "name": "write_file",
-            "description": "Create or overwrite a text file (creates parent directories automatically).",
+            "description": "Create or overwrite a text file (saves an automatic undo checkpoint first).",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -331,7 +365,7 @@ TOOLS = [
         "type": "function",
         "function": {
             "name": "edit_file",
-            "description": "Replace an exact unique text block in a file and preview a colored unified diff.",
+            "description": "Replace an exact unique text block in a file, preview colored diff, and save an undo checkpoint.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -371,7 +405,51 @@ TOOLS = [
             },
         },
     },
+    {
+        "type": "function",
+        "function": {
+            "name": "glob_files",
+            "description": "Find files matching a wildcard glob pattern (e.g. '*.py', '**/*.kt', 'src/*.ts').",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "pattern": {"type": "string", "description": "Glob pattern to match against relative paths or filenames."},
+                    "path": {"type": "string", "description": "Base directory to scan (defaults to cwd)."},
+                },
+                "required": ["pattern"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "fetch_url",
+            "description": "Fetch an external HTTP/HTTPS URL (GET or HEAD) to inspect docs or APIs. Local tbrowser port 8765 is blocked.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "url": {"type": "string", "description": "Full http:// or https:// URL."},
+                    "method": {"type": "string", "description": "GET (default) or HEAD."},
+                    "max_chars": {"type": "integer", "description": "Optional max chars to return (default 3500)."},
+                },
+                "required": ["url"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "undo_last_edit",
+            "description": "Revert the most recent write_file or edit_file checkpoint saved in this session.",
+            "parameters": {
+                "type": "object",
+                "properties": {},
+            },
+        },
+    },
 ]
+
+ALLOWED_TOOLS = {t["function"]["name"] for t in TOOLS}
 
 def now_iso():
     return datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -382,8 +460,6 @@ def sanitize_session(s):
     return s or "default"
 
 def strip_quoted(cmd):
-    # Remove single/double quoted literals so echo "sudo" or grep "su" doesn't false-positive.
-    # Keep $(...) / backtick content intact by scanning character-by-character for quotes.
     out = []
     i = 0
     n = len(cmd)
@@ -407,7 +483,6 @@ def strip_quoted(cmd):
                     i += 2
                     continue
                 if cmd[i] == "\x24" and i + 1 < n and cmd[i + 1] == "(":
-                    # preserve command substitution inside double quotes
                     buf.append(" ; ")
                     i += 2
                     depth = 1
@@ -437,10 +512,7 @@ def strip_quoted(cmd):
 def is_root_escalation(cmd):
     if not cmd:
         return False
-    stripped = strip_quoted(cmd)
-    if ROOT_CMD_TOKEN_RE.search(stripped):
-        return True
-    return False
+    return bool(ROOT_CMD_TOKEN_RE.search(strip_quoted(cmd)))
 
 def is_destructive(cmd):
     if not cmd:
@@ -473,6 +545,18 @@ def clip_text(s, limit=MAX_TOOL_OUT_CHARS):
         return s
     return s[:limit] + f"\n... [truncated {len(s) - limit} chars]"
 
+def _write_secure(path, text):
+    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+    tmp_f = path + ".tmp"
+    fd = os.open(tmp_f, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        f.write(text)
+    os.replace(tmp_f, path)
+    try:
+        os.chmod(path, 0o600)
+    except OSError:
+        pass
+
 def load_history(path, session, reset):
     if reset and os.path.exists(path):
         try:
@@ -497,35 +581,120 @@ def save_history(path, data):
     if len(msgs) > MAX_HISTORY:
         overflow = msgs[:-MAX_HISTORY]
         old_sum = str(data.get("summary", "")).strip()
-        bits = [f"{m.get('role', '?')}: {str(m.get('content', '')).replace(chr(10), ' ')[:140]}" for m in overflow[-10:]]
+        bits = [f"{m.get('role', '?')}: {str(m.get('content', '')).replace(chr(10), ' ')[:160]}" for m in overflow[-12:]]
         merged = (old_sum + "\n" + "\n".join(bits)).strip()
-        if len(merged) > 3000:
-            merged = merged[-3000:]
+        if len(merged) > 3500:
+            merged = merged[-3500:]
         data["summary"] = merged
         data["messages"] = msgs[-MAX_HISTORY:]
     data["updated_at"] = now_iso()
-    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
-    tmp_f = path + ".tmp"
-    with open(tmp_f, "w", encoding="utf-8") as f:
-        json.dump(data, f, ensure_ascii=False, indent=2)
-    os.replace(tmp_f, path)
+    _write_secure(path, json.dumps(data, ensure_ascii=False, indent=2))
 
 def append_log(log_path, role, text):
     try:
-        with open(log_path, "a", encoding="utf-8") as f:
-            one = (text or "").replace("\n", " \\n ")[:1000]
+        os.makedirs(os.path.dirname(log_path) or ".", exist_ok=True)
+        one = (text or "").replace("\n", " \\n ")[:1000]
+        fd = os.open(log_path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
             f.write(f"[{now_iso()}] {role}: {one}\n")
+    except OSError:
+        pass
+
+def backup_index_path(tmp_dir, session):
+    return os.path.join(tmp_dir, f"tbrowser_root_backups_{session}.json")
+
+def save_backup_checkpoint(tmp_dir, session, file_path):
+    idx_path = backup_index_path(tmp_dir, session)
+    items = []
+    if os.path.exists(idx_path):
+        try:
+            items = json.load(open(idx_path, encoding="utf-8"))
+            if not isinstance(items, list):
+                items = []
+        except Exception:
+            items = []
+    existed = os.path.isfile(file_path)
+    content = None
+    if existed:
+        try:
+            if os.path.getsize(file_path) > 512 * 1024:
+                return
+            with open(file_path, "r", encoding="utf-8", errors="replace") as f:
+                content = f.read()
+        except Exception:
+            return
+    items.append({"path": file_path, "existed": existed, "content": content, "ts": now_iso()})
+    if len(items) > MAX_BACKUPS:
+        items = items[-MAX_BACKUPS:]
+    try:
+        _write_secure(idx_path, json.dumps(items, ensure_ascii=False))
     except Exception:
         pass
 
-def print_header(provider, model, cwd, uid, session, hist_path, auto_yes, no_exec):
-    mode = "PLAN-ONLY" if no_exec else ("AUTO NON-ROOT | ROOT=Y/N" if auto_yes else "INTERACTIVE | ROOT=Y/N")
+def pop_and_restore_backup(tmp_dir, session):
+    idx_path = backup_index_path(tmp_dir, session)
+    if not os.path.exists(idx_path):
+        return False, "No saved edit checkpoints found to undo."
+    try:
+        items = json.load(open(idx_path, encoding="utf-8"))
+    except Exception as e:
+        return False, f"Failed reading backup index: {e}"
+    if not isinstance(items, list) or not items:
+        return False, "Backup stack is empty — nothing to undo."
+    entry = items.pop()
+    target = str(entry.get("path") or "")
+    existed = bool(entry.get("existed", False))
+    try:
+        if existed:
+            os.makedirs(os.path.dirname(target) or ".", exist_ok=True)
+            with open(target, "w", encoding="utf-8") as f:
+                f.write(str(entry.get("content") or ""))
+            msg = f"Restored {target} (saved {entry.get('ts', '')})"
+        else:
+            if os.path.exists(target):
+                os.remove(target)
+                msg = f"Removed newly created file {target} (undo write_file)"
+            else:
+                msg = f"File already removed: {target}"
+        _write_secure(idx_path, json.dumps(items, ensure_ascii=False))
+        return True, msg
+    except Exception as e:
+        return False, f"Undo failed for {target}: {e}"
+
+def load_project_context(cwd):
+    parts = []
+    for fn in CONTEXT_FILES:
+        fp = os.path.join(cwd, fn)
+        if os.path.isfile(fp):
+            try:
+                with open(fp, "r", encoding="utf-8", errors="ignore") as f:
+                    txt = f.read(1600).strip()
+                if txt:
+                    parts.append(f"Project guide ({fn}):\n{txt}")
+                    break
+            except Exception:
+                pass
+    if shutil.which("git") and os.path.exists(os.path.join(cwd, ".git")):
+        try:
+            br = subprocess.run(["git", "rev-parse", "--abbrev-ref", "HEAD"], cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, timeout=3)
+            st = subprocess.run(["git", "status", "--short"], cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, timeout=3)
+            if br.returncode == 0:
+                branch = br.stdout.strip()
+                dirty = len([l for l in st.stdout.splitlines() if l.strip()])
+                parts.append(f"Git repo: branch={branch}, modified_entries={dirty}")
+        except Exception:
+            pass
+    return "\n\n".join(parts)
+
+def print_header(provider, model, cwd, uid, session, hist_path, auto_yes, no_exec, has_alt, repl_mode):
+    mode = "REPL" if repl_mode else ("PLAN-ONLY" if no_exec else ("AUTO NON-ROOT | ROOT=Y/N" if auto_yes else "INTERACTIVE | ROOT=Y/N"))
+    failover = "ON" if has_alt else "same-provider"
     print(dim("╭──────────────────────────────────────────────────────────────╮"))
-    print(dim("│ ") + white_bold("OPENCODE ROOT AGENT") + dim("  •  0% tbrowser  •  ") + red_bold("ROOT GUARD ON") + dim("         │"))
-    print(dim("│ ") + dim("provider: ") + white(provider) + dim("  model: ") + white(model))
+    print(dim("│ ") + white_bold("OPENCODE ROOT AGENT ULTRA") + dim(" • 0% tbrowser • ") + red_bold("ROOT GUARD ON") + dim("     │"))
+    print(dim("│ ") + dim("provider: ") + white(provider) + dim("  model: ") + white(model) + dim("  failover: ") + cyan(failover))
     print(dim("│ ") + dim("cwd: ") + white(cwd) + dim("  uid: ") + (red_bold(str(uid)) if uid == 0 else green(str(uid))) + dim("  mode: ") + white(mode))
     print(dim("│ ") + dim("session: ") + white(session) + dim("  memory: ") + dim(hist_path))
-    print(dim("│ ") + dim("colors: ") + white("AI/thinking") + dim(" | ") + green("normal cmd") + dim(" | ") + red_bold("root cmd (y/n)"))
+    print(dim("│ ") + dim("tools: ") + cyan("10 OpenCode tools") + dim(" | ") + white("AI") + dim(" / ") + green("shell") + dim(" / ") + red_bold("root(y/n)"))
     print(dim("╰──────────────────────────────────────────────────────────────╯"))
 
 def print_ai_thinking(text):
@@ -552,8 +721,7 @@ def print_diff(old_text, new_text, path):
     if not diff_lines:
         print(dim("  (no line changes)"))
         return
-    shown = diff_lines[:60]
-    for dl in shown:
+    for dl in diff_lines[:60]:
         if dl.startswith("+++") or dl.startswith("---"):
             print(dim(f"  {dl}"))
         elif dl.startswith("@@"):
@@ -575,7 +743,6 @@ def prompt_interactive(prompt_msg):
             return sys.stdin.readline()
         except (EOFError, KeyboardInterrupt):
             return "q"
-    # Even when stdout/stdin are redirected, allow real interactive approval via /dev/tty
     try:
         with open("/dev/tty", "r+") as tty:
             tty.write(prompt_msg)
@@ -604,7 +771,7 @@ def fetch_available_models(api_base, api_key):
     url = api_base.rstrip("/") + "/models"
     req = urllib.request.Request(
         url,
-        headers={"Authorization": f"Bearer {api_key}", "User-Agent": "opencode-root-agent/7.0"},
+        headers={"Authorization": f"Bearer {api_key}", "User-Agent": "opencode-root-agent/8.0"},
         method="GET",
     )
     try:
@@ -641,17 +808,18 @@ def call_llm(api_base, api_key, model, messages, provider):
         "tool_choice": "auto",
         "temperature": 0.2,
     }
-    req = urllib.request.Request(
-        url,
-        data=json.dumps(payload).encode("utf-8"),
-        headers={
-            "Authorization": f"Bearer {api_key}",
-            "Content-Type": "application/json",
-            "User-Agent": "opencode-root-agent/7.0",
-        },
-        method="POST",
-    )
+    body_bytes = json.dumps(payload).encode("utf-8")
     for attempt in range(4):
+        req = urllib.request.Request(
+            url,
+            data=body_bytes,
+            headers={
+                "Authorization": f"Bearer {api_key}",
+                "Content-Type": "application/json",
+                "User-Agent": "opencode-root-agent/8.0",
+            },
+            method="POST",
+        )
         try:
             with urllib.request.urlopen(req, timeout=90) as resp:
                 return json.loads(resp.read().decode("utf-8"))
@@ -667,6 +835,12 @@ def call_llm(api_base, api_key, model, messages, provider):
                 time.sleep(wait_s)
                 continue
             raise RuntimeError(f"{label} API HTTP {e.code}: {err_body}")
+        except (urllib.error.URLError, TimeoutError, ConnectionResetError) as e:
+            if attempt < 2:
+                print(white(f"  [i] {label} transient network error — retrying ({attempt + 1}/2)..."), flush=True)
+                time.sleep(1.5)
+                continue
+            raise RuntimeError(f"{label} API error: {e}")
         except Exception as e:
             raise RuntimeError(f"{label} API error: {e}")
 
@@ -730,15 +904,15 @@ def tool_read_file(cwd, args):
     formatted = "".join(f"{idx}: {ln}" for idx, ln in enumerate(slice_lines, start=start))
     if len(formatted) > MAX_FILE_READ_CHARS:
         formatted = formatted[:MAX_FILE_READ_CHARS] + f"\n... [truncated at {MAX_FILE_READ_CHARS} chars; total lines={total}]"
-    meta = f"{path} (lines {start}-{stop} of {total})"
-    return True, formatted or "(empty file)", meta
+    return True, formatted or "(empty file)", f"{path} (lines {start}-{stop} of {total})"
 
-def tool_write_file(cwd, args):
+def tool_write_file(cwd, args, tmp_dir, session):
     path = resolve_path(cwd, args.get("path", ""))
     content = args.get("content")
     if content is None:
         return False, "Missing 'content' argument.", ""
     content = str(content)
+    save_backup_checkpoint(tmp_dir, session, path)
     try:
         os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
         with open(path, "w", encoding="utf-8") as f:
@@ -748,9 +922,9 @@ def tool_write_file(cwd, args):
     except Exception as e:
         return False, f"Write error: {e}", ""
     n_lines = content.count("\n") + (1 if content and not content.endswith("\n") else 0)
-    return True, f"Wrote {len(content)} bytes ({n_lines} lines) to {path}", f"{path} (+{n_lines} lines)"
+    return True, f"Wrote {len(content)} bytes ({n_lines} lines) to {path} [checkpoint saved]", f"{path} (+{n_lines} lines)"
 
-def tool_edit_file(cwd, args):
+def tool_edit_file(cwd, args, tmp_dir, session):
     path = resolve_path(cwd, args.get("path", ""))
     old_text = str(args.get("old_text") or "")
     new_text = str(args.get("new_text") or "")
@@ -768,13 +942,14 @@ def tool_edit_file(cwd, args):
         return False, f"old_text not found in {path}", None
     if count > 1:
         return False, f"old_text matched {count} times in {path}; provide more context for a unique match.", None
+    save_backup_checkpoint(tmp_dir, session, path)
     updated = src.replace(old_text, new_text, 1)
     try:
         with open(path, "w", encoding="utf-8") as f:
             f.write(updated)
     except PermissionError:
         return False, f"Permission denied writing {path}", None
-    return True, f"Updated {path} (1 replacement).", (src, updated, path)
+    return True, f"Updated {path} (1 replacement, checkpoint saved).", (src, updated, path)
 
 def tool_list_dir(cwd, args):
     path = resolve_path(cwd, args.get("path", "."))
@@ -791,8 +966,7 @@ def tool_list_dir(cwd, args):
             rows.append(f"[DIR]  {name}/")
         else:
             try:
-                sz = os.path.getsize(full)
-                rows.append(f"[FILE] {name} ({sz} B)")
+                rows.append(f"[FILE] {name} ({os.path.getsize(full)} B)")
             except Exception:
                 rows.append(f"[FILE] {name}")
     if len(entries) > 200:
@@ -818,9 +992,9 @@ def tool_search_files(cwd, args):
             dirs[:] = sorted(d for d in dirs if d not in SKIP_DIRS)
             for fn in sorted(files):
                 files_iter.append(os.path.join(root, fn))
-                if len(files_iter) > 3000:
+                if len(files_iter) > 3500:
                     break
-            if len(files_iter) > 3000:
+            if len(files_iter) > 3500:
                 break
     else:
         return False, f"Path not found: {target}", ""
@@ -832,13 +1006,11 @@ def tool_search_files(cwd, args):
             if os.path.getsize(fp) > 1024 * 1024:
                 continue
             with open(fp, "rb") as bf:
-                chunk = bf.read(512)
-                if b"\x00" in chunk:
+                if b"\x00" in bf.read(512):
                     continue
             with open(fp, "r", encoding="utf-8", errors="ignore") as f:
                 for ln_no, line in enumerate(f, start=1):
-                    matched = rx.search(line) if use_rx else (pattern.lower() in line.lower())
-                    if matched:
+                    if rx.search(line) if use_rx else (pattern.lower() in line.lower()):
                         rel = os.path.relpath(fp, cwd) if target.startswith(cwd) else fp
                         hits.append(f"{rel}:{ln_no}: {line.rstrip()[:160]}")
                         if len(hits) >= MAX_SEARCH_HITS:
@@ -847,41 +1019,121 @@ def tool_search_files(cwd, args):
             continue
     return True, "\n".join(hits) or f"No matches for '{pattern}'", f"{len(hits)} hit(s)"
 
-def main():
-    provider = os.environ.get("TB_RA_PROVIDER", "groq").strip().lower()
-    if provider not in ("groq", "gemini"):
-        provider = "groq"
-    api_key = os.environ.get("TB_RA_API_KEY", "").strip()
-    default_base = "https://generativelanguage.googleapis.com/v1beta/openai" if provider == "gemini" else "https://api.groq.com/openai/v1"
-    default_model = "gemini-4-hydrogen" if provider == "gemini" else "openai/gpt-oss-120b"
-    api_base = os.environ.get("TB_RA_BASE", default_base).strip() or default_base
-    model = os.environ.get("TB_RA_MODEL", default_model).strip() or default_model
-    session = sanitize_session(os.environ.get("TB_RA_SESSION", "default"))
-    tmp_dir = os.environ.get("TB_RA_TMP", "/tmp").strip() or "/tmp"
-    cwd = resolve_path(os.getcwd(), os.environ.get("TB_RA_CWD", os.getcwd()))
-    if not os.path.isdir(cwd):
-        cwd = os.getcwd()
-    prompt = os.environ.get("TB_RA_PROMPT", "").strip()
-    auto_yes = os.environ.get("TB_RA_YES", "0") == "1"
-    no_exec = os.environ.get("TB_RA_NOEXEC", "0") == "1"
-    reset = os.environ.get("TB_RA_NEW", "0") == "1"
+def tool_glob_files(cwd, args):
+    pattern = str(args.get("pattern") or "").strip()
+    base = resolve_path(cwd, args.get("path", "."))
+    if not pattern:
+        return False, "Missing 'pattern' argument.", ""
+    if not os.path.isdir(base):
+        return False, f"Not a directory: {base}", ""
+    pat_norm = pattern.lstrip("./")
+    matches = []
+    for root, dirs, files in os.walk(base):
+        dirs[:] = sorted(d for d in dirs if d not in SKIP_DIRS)
+        for fn in sorted(files):
+            fp = os.path.join(root, fn)
+            rel = os.path.relpath(fp, base).replace(os.sep, "/")
+            if (
+                fnmatch.fnmatch(rel, pat_norm)
+                or fnmatch.fnmatch(fn, pat_norm)
+                or (pat_norm.startswith("**/") and fnmatch.fnmatch(rel, pat_norm[3:]))
+            ):
+                matches.append(rel)
+                if len(matches) >= MAX_GLOB_HITS:
+                    break
+        if len(matches) >= MAX_GLOB_HITS:
+            break
+    out = "\n".join(matches) or f"No files matched '{pattern}'"
+    return True, out, f"{len(matches)} file(s)"
+
+def tool_fetch_url(args, blocked_port):
+    url = str(args.get("url") or "").strip()
+    method = str(args.get("method") or "GET").strip().upper()
+    if method not in ("GET", "HEAD"):
+        method = "GET"
     try:
-        max_steps = max(1, min(30, int(os.environ.get("TB_RA_STEPS", "12"))))
-    except ValueError:
-        max_steps = 12
+        max_chars = max(200, min(12000, int(args.get("max_chars") or 3500)))
+    except Exception:
+        max_chars = 3500
+    parsed = urllib.parse.urlparse(url)
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        return False, f"Invalid URL (http/https required): {url}", ""
+    host_l = parsed.hostname.lower()
+    port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    if host_l in ("127.0.0.1", "localhost", "::1") and str(port) in (str(blocked_port), "8765"):
+        return False, f"BLOCKED: -r standalone mode prohibits accessing local tbrowser server (:{port}).", ""
+    req = urllib.request.Request(url, method=method, headers={"User-Agent": "opencode-root-agent/8.0"})
+    try:
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            status = resp.status
+            ct = resp.headers.get("Content-Type", "")
+            if method == "HEAD":
+                hdrs = "\n".join(f"{k}: {v}" for k, v in list(resp.headers.items())[:25])
+                return True, f"HTTP {status}\n{hdrs}", f"HTTP {status}"
+            body = resp.read(max_chars * 2).decode("utf-8", errors="replace")
+            if "html" in ct.lower():
+                body = re.sub(r"<(script|style)[^>]*>.*?</\1>", " ", body, flags=re.DOTALL | re.IGNORECASE)
+                body = re.sub(r"<[^>]+>", " ", body)
+                body = re.sub(r"\s+", " ", body).strip()
+            return True, f"HTTP {status} ({ct})\n{clip_text(body, max_chars)}", f"HTTP {status} ({len(body)} chars)"
+    except urllib.error.HTTPError as e:
+        return False, f"HTTP {e.code}: {e.reason}", f"HTTP {e.code}"
+    except Exception as e:
+        return False, f"Fetch error: {e}", ""
 
-    os.makedirs(tmp_dir, exist_ok=True)
-    hist_path = os.path.join(tmp_dir, f"tbrowser_root_agent_history_{session}.json")
-    log_path = os.path.join(tmp_dir, f"tbrowser_root_agent_prompts_{session}.log")
+class AgentState:
+    def __init__(self):
+        self.provider = os.environ.get("TB_RA_PROVIDER", "groq").strip().lower()
+        if self.provider not in ("groq", "gemini"):
+            self.provider = "groq"
+        self.api_key = os.environ.get("TB_RA_API_KEY", "").strip()
+        d_base = "https://generativelanguage.googleapis.com/v1beta/openai" if self.provider == "gemini" else "https://api.groq.com/openai/v1"
+        d_model = "gemini-4-hydrogen" if self.provider == "gemini" else "openai/gpt-oss-120b"
+        self.api_base = os.environ.get("TB_RA_BASE", d_base).strip() or d_base
+        self.model = os.environ.get("TB_RA_MODEL", d_model).strip() or d_model
+        self.alt_provider = os.environ.get("TB_RA_ALT_PROVIDER", "").strip().lower()
+        self.alt_api_key = os.environ.get("TB_RA_ALT_API_KEY", "").strip()
+        self.alt_model = os.environ.get("TB_RA_ALT_MODEL", "").strip()
+        self.alt_base = os.environ.get("TB_RA_ALT_BASE", "").strip()
+        self.session = sanitize_session(os.environ.get("TB_RA_SESSION", "default"))
+        self.tmp_dir = os.environ.get("TB_RA_TMP", "/tmp").strip() or "/tmp"
+        self.cwd = resolve_path(os.getcwd(), os.environ.get("TB_RA_CWD", os.getcwd()))
+        if not os.path.isdir(self.cwd):
+            self.cwd = os.getcwd()
+        self.auto_yes = os.environ.get("TB_RA_YES", "0") == "1"
+        self.no_exec = os.environ.get("TB_RA_NOEXEC", "0") == "1"
+        self.reset = os.environ.get("TB_RA_NEW", "0") == "1"
+        self.blocked_port = os.environ.get("TB_RA_BLOCKED_PORT", "8765").strip() or "8765"
+        try:
+            self.max_steps = max(1, min(30, int(os.environ.get("TB_RA_STEPS", "14"))))
+        except ValueError:
+            self.max_steps = 14
+        os.makedirs(self.tmp_dir, exist_ok=True)
+        self.hist_path = os.path.join(self.tmp_dir, f"tbrowser_root_agent_history_{self.session}.json")
+        self.log_path = os.path.join(self.tmp_dir, f"tbrowser_root_agent_prompts_{self.session}.log")
+        self.data = load_history(self.hist_path, self.session, self.reset)
+        self.total_tokens = 0
 
-    data = load_history(hist_path, session, reset)
-    prior_msgs = data.get("messages", [])
-    summary = str(data.get("summary", "")).strip()
+    def switch_to_alt_provider(self):
+        if not self.alt_api_key or not self.alt_provider:
+            return False
+        old_p, old_k, old_m, old_b = self.provider, self.api_key, self.model, self.api_base
+        self.provider, self.api_key, self.model, self.api_base = (
+            self.alt_provider, self.alt_api_key, self.alt_model, self.alt_base
+        )
+        self.alt_provider, self.alt_api_key, self.alt_model, self.alt_base = old_p, old_k, old_m, old_b
+        return True
 
+def run_turn(st, prompt):
+    t_start = time.time()
+    prior_msgs = st.data.get("messages", [])
+    summary = str(st.data.get("summary", "")).strip()
+    proj_ctx = load_project_context(st.cwd)
     uid = os.geteuid() if hasattr(os, "geteuid") else -1
-    print_header(provider, model, cwd, uid, session, hist_path, auto_yes, no_exec)
 
-    sys_content = SYSTEM_PROMPT + f"\nCurrent working directory: {cwd}\nProcess uid: {uid}"
+    sys_content = SYSTEM_PROMPT + f"\nCurrent working directory: {st.cwd}\nProcess uid: {uid}"
+    if proj_ctx:
+        sys_content += "\n\n" + proj_ctx
     if summary:
         sys_content += "\n\nEarlier session memory summary:\n" + summary
 
@@ -894,49 +1146,68 @@ def main():
     active_msgs.append({"role": "user", "content": prompt})
 
     executed_digest = []
-    failed_models = set()
+    failed_keys = set()
+    alt_switched = False
+    turn_tokens = 0
+    steps_used = 0
+    last_call_sig = ""
+    dup_count = 0
     final_answer = ""
     aborted = False
 
-    def next_alt_model(cur_model, is_overload=False):
-        prio = GEMINI_FALLBACK_PRIORITY if provider == "gemini" else GROQ_FALLBACK_PRIORITY
+    def next_alt_model(is_overload=False):
+        prio = GEMINI_FALLBACK_PRIORITY if st.provider == "gemini" else GROQ_FALLBACK_PRIORITY
         if is_overload:
             for cand in prio:
-                if cand != cur_model and cand not in failed_models:
+                if cand != st.model and (st.provider, cand) not in failed_keys:
                     return cand
-        avail = [m for m in fetch_available_models(api_base, api_key) if m not in failed_models]
-        return pick_fallback_model(avail, cur_model, provider)
+        avail = [m for m in fetch_available_models(st.api_base, st.api_key) if (st.provider, m) not in failed_keys]
+        return pick_fallback_model(avail, st.model, st.provider)
 
-    for step in range(1, max_steps + 1):
+    for step in range(1, st.max_steps + 1):
+        steps_used = step
         resp = None
-        for _fb_try in range(3):
+        for _fb_try in range(5):
             try:
-                resp = call_llm(api_base, api_key, model, active_msgs, provider)
+                resp = call_llm(st.api_base, st.api_key, st.model, active_msgs, st.provider)
                 break
             except Exception as e:
                 err_s = str(e)
                 is_missing = ("HTTP 404" in err_s or "model_not_found" in err_s)
                 is_overload = ("HTTP 503" in err_s or "HTTP 504" in err_s or "UNAVAILABLE" in err_s or "high demand" in err_s.lower())
+                is_rate = ("HTTP 429" in err_s or "rate_limit" in err_s.lower())
                 if is_missing or is_overload:
-                    failed_models.add(model)
-                    alt = next_alt_model(model, is_overload=is_overload)
-                    if alt and alt not in failed_models:
+                    failed_keys.add((st.provider, st.model))
+                    alt = next_alt_model(is_overload=is_overload)
+                    if alt and (st.provider, alt) not in failed_keys:
                         why = "overloaded (503/504)" if is_overload else "unavailable (404)"
-                        print(white(f"  [i] Model '{model}' {why} — switching to '{alt}'"), flush=True)
-                        model = alt
+                        print(white(f"  [i] Model '{st.model}' {why} — switching to '{alt}'"), flush=True)
+                        st.model = alt
+                        continue
+                if (is_missing or is_overload or is_rate) and not alt_switched and st.alt_api_key:
+                    old_label = f"{st.provider}/{st.model}"
+                    if st.switch_to_alt_provider():
+                        alt_switched = True
+                        print(yellow(f"  [i] Provider '{old_label}' exhausted — auto-failover to {st.provider}/{st.model}!"), flush=True)
                         continue
                 print(red_bold(f"[!] {err_s}"), file=sys.stderr)
                 if executed_digest:
                     partial = f"Stopped early ({err_s[:160]}).\n[Actions this turn: " + " ; ".join(executed_digest) + "]"
-                    data["messages"].append({"role": "user", "content": prompt, "ts": now_iso()})
-                    data["messages"].append({"role": "assistant", "content": partial, "ts": now_iso()})
-                    save_history(hist_path, data)
-                append_log(log_path, "USER", prompt)
-                append_log(log_path, "ERROR", err_s)
-                sys.exit(1)
+                    st.data["messages"].append({"role": "user", "content": prompt, "ts": now_iso()})
+                    st.data["messages"].append({"role": "assistant", "content": partial, "ts": now_iso()})
+                    save_history(st.hist_path, st.data)
+                append_log(st.log_path, "USER", prompt)
+                append_log(st.log_path, "ERROR", err_s)
+                return 1
         if resp is None:
-            print(red_bold("[!] All fallback models failed."), file=sys.stderr)
-            sys.exit(1)
+            print(red_bold("[!] All fallback models & providers failed."), file=sys.stderr)
+            return 1
+
+        usage = resp.get("usage") or {}
+        if isinstance(usage, dict):
+            tot = int(usage.get("total_tokens") or 0)
+            turn_tokens += tot
+            st.total_tokens += tot
 
         choices = resp.get("choices") or []
         if not choices:
@@ -959,11 +1230,7 @@ def main():
         if clean_content:
             print(white(f"  {clean_content}"))
 
-        active_msgs.append({
-            "role": "assistant",
-            "content": raw_content or None,
-            "tool_calls": tool_calls,
-        })
+        active_msgs.append({"role": "assistant", "content": raw_content or None, "tool_calls": tool_calls})
 
         for tc in tool_calls:
             tc_id = tc.get("id") or f"call_{step}"
@@ -972,17 +1239,31 @@ def main():
             raw_args = fn.get("arguments") or "{}"
             try:
                 args = json.loads(raw_args) if isinstance(raw_args, str) else raw_args
+                if not isinstance(args, dict):
+                    args = {}
             except Exception:
-                args = {}
+                active_msgs.append({"role": "tool", "tool_call_id": tc_id, "content": "ERROR: malformed JSON tool arguments; resend valid JSON."})
+                continue
 
-            # Enforce 0% tbrowser: explicitly block any hallucinated run_tbrowser tool call
-            if fn_name not in ("run_shell", "run_root", "read_file", "write_file", "edit_file", "list_dir", "search_files"):
+            if fn_name not in ALLOWED_TOOLS:
                 print(red(f"  🛑 Blocked unknown/disallowed tool: {fn_name}"))
                 active_msgs.append({
                     "role": "tool",
                     "tool_call_id": tc_id,
-                    "content": f"BLOCKED: tool '{fn_name}' is not available in -r standalone mode (0% tbrowser). Use run_shell, run_root, read_file, write_file, edit_file, list_dir, or search_files.",
+                    "content": f"BLOCKED: tool '{fn_name}' is not available in -r standalone mode (0% tbrowser).",
                 })
+                continue
+
+            # Loop guard: break identical repeating tool calls
+            sig = f"{fn_name}:{json.dumps(args, sort_keys=True)}"
+            if sig == last_call_sig:
+                dup_count += 1
+            else:
+                last_call_sig = sig
+                dup_count = 1
+            if dup_count >= 3:
+                print(yellow(f"  [i] Loop-guard intercepted duplicate {fn_name} call."))
+                active_msgs.append({"role": "tool", "tool_call_id": tc_id, "content": "LOOP_GUARD: identical tool call repeated 3 times. Choose a different approach or summarize."})
                 continue
 
             print("")
@@ -993,18 +1274,17 @@ def main():
                     active_msgs.append({"role": "tool", "tool_call_id": tc_id, "content": "ERROR: empty command"})
                     continue
 
-                # Auto-reclassify any su/sudo/doas escalation inside run_shell as ROOT
                 escalated = (fn_name == "run_shell" and is_root_escalation(cmd_str))
                 is_root_cmd = (fn_name == "run_root") or escalated
 
                 if is_root_cmd:
                     badge = "ROOT ESCALATION" if escalated else "ROOT COMMAND"
-                    print(red_bold(f"┌─ [Step {step}/{max_steps}] ⚠ {badge} (su) ─────────────────────"))
+                    print(red_bold(f"┌─ [Step {step}/{st.max_steps}] ⚠ {badge} (su) ─────────────────────"))
                     if reason:
                         print(white(f"│  reason : {reason}"))
                     print(red_bold(f"│  # {cmd_str}"))
                 else:
-                    print(dim(f"┌─ [Step {step}/{max_steps}] ") + green_bold("SHELL") + dim(" ────────────────────────────────"))
+                    print(dim(f"┌─ [Step {step}/{st.max_steps}] ") + green_bold("SHELL") + dim(" ────────────────────────────────"))
                     if reason:
                         print(white(f"│  reason : {reason}"))
                     print(green(f"│  \x24 {cmd_str}"))
@@ -1016,7 +1296,7 @@ def main():
                     active_msgs.append({"role": "tool", "tool_call_id": tc_id, "content": f"BLOCKED: {block_reason}"})
                     continue
 
-                if no_exec:
+                if st.no_exec:
                     print(dim("└─ [plan-only] skipped (--no-exec)"))
                     executed_digest.append(f"PLANNED `{cmd_str[:80]}`")
                     active_msgs.append({"role": "tool", "tool_call_id": tc_id, "content": f"PLAN_ONLY: skipped '{cmd_str}'"})
@@ -1028,11 +1308,7 @@ def main():
                     if ans is None:
                         print(red("└─ ⛔ Non-interactive shell: ROOT command skipped (requires interactive y/n)."))
                         executed_digest.append(f"ROOT_SKIPPED_NONINTERACTIVE `{cmd_str[:80]}`")
-                        active_msgs.append({
-                            "role": "tool",
-                            "tool_call_id": tc_id,
-                            "content": "SKIPPED: root command ALWAYS requires interactive y/n approval from the user.",
-                        })
+                        active_msgs.append({"role": "tool", "tool_call_id": tc_id, "content": "SKIPPED: root command ALWAYS requires interactive y/n approval from the user."})
                         continue
                     ans_norm = ans.strip().lower()
                     if ans_norm == "q":
@@ -1045,16 +1321,14 @@ def main():
                         executed_digest.append(f"ROOT_DECLINED `{cmd_str[:80]}`")
                         active_msgs.append({"role": "tool", "tool_call_id": tc_id, "content": "User declined to run this root command."})
                         continue
-                    # Execute via su -c (unless already escalated command itself starts with su/sudo)
-                    rc, out, ms = exec_shell_cmd(cmd_str, cwd, as_root=(not escalated))
+                    rc, out, ms = exec_shell_cmd(cmd_str, st.cwd, as_root=(not escalated))
                     print(red(f"└─ exit {rc} ({ms}ms):"))
                     for line in clip_text(out, 1500).splitlines():
                         print(white(f"   {line}"))
                     executed_digest.append(f"ROOT `{cmd_str[:80]}` (rc={rc})")
                     active_msgs.append({"role": "tool", "tool_call_id": tc_id, "content": f"EXIT_CODE={rc}\nOUTPUT:\n{out}"})
                 else:
-                    should_run = auto_yes
-                    if not should_run:
+                    if not st.auto_yes:
                         ans = prompt_interactive(green("│  Run command? [Y/n/q]: "))
                         if ans is None:
                             print(dim("└─ Non-interactive shell requires --yes-all (or --yes) to run commands."))
@@ -1072,7 +1346,7 @@ def main():
                             executed_digest.append(f"SKIPPED `{cmd_str[:80]}`")
                             active_msgs.append({"role": "tool", "tool_call_id": tc_id, "content": "User declined this command."})
                             continue
-                    rc, out, ms = exec_shell_cmd(cmd_str, cwd, as_root=False)
+                    rc, out, ms = exec_shell_cmd(cmd_str, st.cwd, as_root=False)
                     print(green(f"└─ exit {rc} ({ms}ms):"))
                     for line in clip_text(out, 1500).splitlines():
                         print(white(f"   {line}"))
@@ -1081,16 +1355,16 @@ def main():
 
             elif fn_name == "read_file":
                 target = str(args.get("path") or "")
-                print(dim(f"┌─ [Step {step}/{max_steps}] ") + cyan("READ") + dim(f" {target}"))
-                ok, res, meta = tool_read_file(cwd, args)
+                print(dim(f"┌─ [Step {step}/{st.max_steps}] ") + cyan("READ") + dim(f" {target}"))
+                ok, res, meta = tool_read_file(st.cwd, args)
                 print((green("└─ ✓ ") + dim(meta)) if ok else (red("└─ ✗ ") + red(res)))
                 executed_digest.append(f"READ `{target}`")
                 active_msgs.append({"role": "tool", "tool_call_id": tc_id, "content": res})
 
             elif fn_name == "list_dir":
                 target = str(args.get("path") or ".")
-                print(dim(f"┌─ [Step {step}/{max_steps}] ") + cyan("LIST") + dim(f" {target}"))
-                ok, res, meta = tool_list_dir(cwd, args)
+                print(dim(f"┌─ [Step {step}/{st.max_steps}] ") + cyan("LIST") + dim(f" {target}"))
+                ok, res, meta = tool_list_dir(st.cwd, args)
                 print((green("└─ ✓ ") + dim(meta)) if ok else (red("└─ ✗ ") + red(res)))
                 executed_digest.append(f"LIST `{target}`")
                 active_msgs.append({"role": "tool", "tool_call_id": tc_id, "content": res})
@@ -1098,21 +1372,49 @@ def main():
             elif fn_name == "search_files":
                 pat = str(args.get("pattern") or "")
                 target = str(args.get("path") or ".")
-                print(dim(f"┌─ [Step {step}/{max_steps}] ") + cyan("SEARCH") + dim(f" /{pat}/ in {target}"))
-                ok, res, meta = tool_search_files(cwd, args)
+                print(dim(f"┌─ [Step {step}/{st.max_steps}] ") + cyan("SEARCH") + dim(f" /{pat}/ in {target}"))
+                ok, res, meta = tool_search_files(st.cwd, args)
                 print((green("└─ ✓ ") + dim(meta)) if ok else (red("└─ ✗ ") + red(res)))
                 executed_digest.append(f"SEARCH `{pat}`")
                 active_msgs.append({"role": "tool", "tool_call_id": tc_id, "content": res})
 
+            elif fn_name == "glob_files":
+                pat = str(args.get("pattern") or "")
+                target = str(args.get("path") or ".")
+                print(dim(f"┌─ [Step {step}/{st.max_steps}] ") + cyan("GLOB") + dim(f" {pat} in {target}"))
+                ok, res, meta = tool_glob_files(st.cwd, args)
+                print((green("└─ ✓ ") + dim(meta)) if ok else (red("└─ ✗ ") + red(res)))
+                executed_digest.append(f"GLOB `{pat}`")
+                active_msgs.append({"role": "tool", "tool_call_id": tc_id, "content": res})
+
+            elif fn_name == "fetch_url":
+                url = str(args.get("url") or "")
+                print(dim(f"┌─ [Step {step}/{st.max_steps}] ") + cyan("FETCH") + dim(f" {url}"))
+                ok, res, meta = tool_fetch_url(args, st.blocked_port)
+                print((green("└─ ✓ ") + dim(meta)) if ok else (red("└─ ✗ ") + red(res)))
+                executed_digest.append(f"FETCH `{url[:80]}`")
+                active_msgs.append({"role": "tool", "tool_call_id": tc_id, "content": res})
+
+            elif fn_name == "undo_last_edit":
+                print(dim(f"┌─ [Step {step}/{st.max_steps}] ") + yellow("UNDO"))
+                if st.no_exec:
+                    print(dim("└─ [plan-only] skipped (--no-exec)"))
+                    active_msgs.append({"role": "tool", "tool_call_id": tc_id, "content": "PLAN_ONLY: undo skipped."})
+                    continue
+                ok, msg_u = pop_and_restore_backup(st.tmp_dir, st.session)
+                print((green("└─ ✓ ") + white(msg_u)) if ok else (red("└─ ✗ ") + red(msg_u)))
+                executed_digest.append(f"UNDO ({'ok' if ok else 'miss'})")
+                active_msgs.append({"role": "tool", "tool_call_id": tc_id, "content": msg_u})
+
             elif fn_name in ("write_file", "edit_file"):
                 target = str(args.get("path") or "")
                 label = "WRITE" if fn_name == "write_file" else "EDIT"
-                print(dim(f"┌─ [Step {step}/{max_steps}] ") + green_bold(label) + dim(f" {target}"))
-                if no_exec:
+                print(dim(f"┌─ [Step {step}/{st.max_steps}] ") + green_bold(label) + dim(f" {target}"))
+                if st.no_exec:
                     print(dim("└─ [plan-only] skipped (--no-exec)"))
                     active_msgs.append({"role": "tool", "tool_call_id": tc_id, "content": f"PLAN_ONLY: skipped {label} {target}"})
                     continue
-                if not auto_yes:
+                if not st.auto_yes:
                     ans = prompt_interactive(green(f"│  Apply {label} to {target}? [Y/n/q]: "))
                     if ans is None:
                         print(dim("└─ Non-interactive shell requires --yes-all to modify files."))
@@ -1129,12 +1431,12 @@ def main():
                         active_msgs.append({"role": "tool", "tool_call_id": tc_id, "content": "User declined file modification."})
                         continue
                 if fn_name == "write_file":
-                    ok, res, meta = tool_write_file(cwd, args)
+                    ok, res, meta = tool_write_file(st.cwd, args, st.tmp_dir, st.session)
                     print((green("└─ ✓ ") + dim(meta)) if ok else (red("└─ ✗ ") + red(res)))
                     executed_digest.append(f"WRITE `{target}`")
                     active_msgs.append({"role": "tool", "tool_call_id": tc_id, "content": res})
                 else:
-                    ok, res, diff_info = tool_edit_file(cwd, args)
+                    ok, res, diff_info = tool_edit_file(st.cwd, args, st.tmp_dir, st.session)
                     if ok and diff_info:
                         print_diff(diff_info[0], diff_info[1], diff_info[2])
                         print(green(f"└─ ✓ {res}"))
@@ -1146,24 +1448,109 @@ def main():
         if aborted:
             break
     else:
-        final_answer = f"Reached max steps ({max_steps}). Run a follow-up 'tbrowser -r -a \"continue\" --yes-all' to keep going from saved memory."
+        final_answer = f"Reached max steps ({st.max_steps}). Run a follow-up 'tbrowser -r -a \"continue\" --yes-all' to keep going from saved memory."
 
+    elapsed = time.time() - t_start
     if final_answer:
         print_ai_output(final_answer)
     elif aborted:
         print_ai_output("Stopped by user. Progress saved in /tmp memory.")
 
+    tok_part = f" • {turn_tokens:,} tokens" if turn_tokens > 0 else ""
+    print(dim(f"  ✓ {elapsed:.1f}s • {steps_used} step(s){tok_part} • {st.provider}/{st.model}"))
+
     persisted_assistant = final_answer or "Stopped by user."
     if executed_digest:
         persisted_assistant += "\n[Actions this turn: " + " ; ".join(executed_digest) + "]"
 
-    data["messages"].append({"role": "user", "content": prompt, "ts": now_iso()})
-    data["messages"].append({"role": "assistant", "content": persisted_assistant, "ts": now_iso()})
-    save_history(hist_path, data)
-    append_log(log_path, "USER", prompt)
+    st.data["messages"].append({"role": "user", "content": prompt, "ts": now_iso()})
+    st.data["messages"].append({"role": "assistant", "content": persisted_assistant, "ts": now_iso()})
+    save_history(st.hist_path, st.data)
+    append_log(st.log_path, "USER", prompt)
     for item in executed_digest:
-        append_log(log_path, "TOOL", item)
-    append_log(log_path, "AGENT", final_answer or "Stopped by user.")
+        append_log(st.log_path, "TOOL", item)
+    append_log(st.log_path, "AGENT", final_answer or "Stopped by user.")
+    return 0
+
+def run_repl(st):
+    print(dim("  Interactive OpenCode REPL ready. Commands: /help /status /model /provider /undo /cd /clear /exit"))
+    while True:
+        try:
+            line = prompt_interactive(cyan(f"\n[{st.session}] ") + white_bold("❯ "))
+        except (EOFError, KeyboardInterrupt):
+            print("")
+            break
+        if line is None:
+            break
+        text = line.strip()
+        if not text:
+            continue
+        if text in ("/exit", "/quit", "exit", "quit"):
+            print(dim("  Bye! Session saved in " + st.hist_path))
+            break
+        if text == "/help":
+            print(white("  /help                Show slash commands"))
+            print(white("  /status              Show provider, model, cwd, memory & tokens"))
+            print(white("  /model <id>          Switch active model mid-session"))
+            print(white("  /provider <p>        Switch provider (gemini|groq) if key configured"))
+            print(white("  /undo                Revert last write_file/edit_file checkpoint"))
+            print(white("  /cd <dir>            Change working directory"))
+            print(white("  /clear               Reset /tmp memory for this session"))
+            print(white("  /exit                Exit REPL"))
+            continue
+        if text == "/status":
+            print(white(f"  provider={st.provider} | model={st.model} | cwd={st.cwd}"))
+            print(white(f"  session={st.session} | msgs={len(st.data.get('messages', []))} | tokens={st.total_tokens:,}"))
+            continue
+        if text == "/clear":
+            st.data = load_history(st.hist_path, st.session, reset=True)
+            print(green("  ✓ Session memory cleared."))
+            continue
+        if text == "/undo":
+            ok, msg_u = pop_and_restore_backup(st.tmp_dir, st.session)
+            print((green("  ✓ ") + white(msg_u)) if ok else (red("  ✗ ") + red(msg_u)))
+            continue
+        if text.startswith("/model "):
+            st.model = text[7:].strip() or st.model
+            print(green(f"  ✓ Switched model -> {st.model}"))
+            continue
+        if text.startswith("/provider "):
+            want = text[10:].strip().lower()
+            if want == st.provider:
+                print(white(f"  Already using {st.provider}"))
+            elif want == st.alt_provider and st.alt_api_key:
+                st.switch_to_alt_provider()
+                print(green(f"  ✓ Switched provider -> {st.provider}/{st.model}"))
+            else:
+                print(red(f"  ✗ Cannot switch to '{want}' (missing key or unknown provider)."))
+            continue
+        if text.startswith("/cd "):
+            nxt = resolve_path(st.cwd, text[4:].strip())
+            if os.path.isdir(nxt):
+                st.cwd = nxt
+                print(green(f"  ✓ cwd -> {st.cwd}"))
+            else:
+                print(red(f"  ✗ Not a directory: {nxt}"))
+            continue
+        run_turn(st, text)
+    return 0
+
+def main():
+    st = AgentState()
+    prompt = os.environ.get("TB_RA_PROMPT", "").strip()
+    force_repl = os.environ.get("TB_RA_REPL", "0") == "1"
+    repl_mode = force_repl or (not prompt)
+    uid = os.geteuid() if hasattr(os, "geteuid") else -1
+
+    print_header(st.provider, st.model, st.cwd, uid, st.session, st.hist_path, st.auto_yes, st.no_exec, bool(st.alt_api_key), repl_mode)
+
+    if repl_mode:
+        if not prompt and not sys.stdin.isatty():
+            # Allow piped one-shot or graceful hint in non-TTY
+            print(white("Usage: tbrowser -r -a \"<prompt>\" [--yes-all] [--provider gemini|groq] [--model <id>] [--session <name>] [--cwd <dir>] [--steps <n>] [--no-exec] [--new]"))
+            sys.exit(1)
+        sys.exit(run_repl(st))
+    sys.exit(run_turn(st, prompt))
 
 if __name__ == "__main__":
     main()
@@ -1173,7 +1560,7 @@ TBROOTAGENTPY
     }
 
     fun generateRootAgentCaseBlock(): String {
-        return """    # ===== [22] Standalone OpenCode Root Agent (0% tbrowser server, y/n root gate!) =====
+        return """    # ===== [22] Standalone OpenCode Root Agent ULTRA (0% tbrowser server, y/n root gate!) =====
     -r|--root-agent|-ra)
         _tb_run_root_agent "${'$'}@"
         exit ${'$'}?
