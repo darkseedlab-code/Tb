@@ -633,7 +633,7 @@ TBUNDO
         TB_AG_PORT="${d}PORT" \
         TB_AG_HOST="${d}HOST" \
         python3 - <<'TBAGENTPY'
-import datetime, json, os, re, shlex, subprocess, sys, urllib.error, urllib.request
+import datetime, http.client, json, os, re, shlex, socket, ssl, subprocess, sys, urllib.error, urllib.request
 
 AGENT_META_SUBS = {"-a", "--agent", "agent", "ask", "-r", "--root-agent", "-ra"}
 
@@ -857,6 +857,9 @@ GEMINI_FALLBACK_PRIORITY = [
     "gemini-4-hydrogen",
     "gemini-3.5-flash-lite",
     "gemini-3.8-flash",
+    "gemini-2.5-flash",
+    "gemini-2.5-flash-lite",
+    "gemini-2.0-flash",
 ]
 NON_CHAT_HINTS = (
     "whisper", "tts", "playai", "guard", "safeguard", "embed", "rerank", "orpheus",
@@ -929,19 +932,21 @@ def call_llm(api_base, api_key, model, messages, provider="groq"):
     }
     body_bytes = json.dumps(payload).encode("utf-8")
     import time
-    for attempt in range(4):
+    net_waits = [1.5, 3.0, 5.5, 8.5]
+    for attempt in range(5):
         req = urllib.request.Request(
             url,
             data=body_bytes,
             headers={
                 "Authorization": f"Bearer {api_key}",
                 "Content-Type": "application/json",
-                "User-Agent": "tbrowser-agent/8.0",
+                "Connection": "close",
+                "User-Agent": "tbrowser-agent/8.1",
             },
             method="POST",
         )
         try:
-            with urllib.request.urlopen(req, timeout=60) as resp:
+            with urllib.request.urlopen(req, timeout=75) as resp:
                 return json.loads(resp.read().decode("utf-8"))
         except urllib.error.HTTPError as e:
             err_body = ""
@@ -954,13 +959,18 @@ def call_llm(api_base, api_key, model, messages, provider="groq"):
                 print(f"  [i] {label} 429 rate limit — waiting {wait_s:.1f}s & retrying ({attempt + 1}/3)...", flush=True)
                 time.sleep(wait_s)
                 continue
-            raise RuntimeError(f"{label} API HTTP {e.code}: {err_body}")
-        except (urllib.error.URLError, TimeoutError, ConnectionResetError) as e:
-            if attempt < 2:
-                print(f"  [i] {label} transient network error — retrying ({attempt + 1}/2)...", flush=True)
+            if e.code in (500, 502, 503, 504) and attempt < 1:
+                print(f"  [i] {label} HTTP {e.code} hiccup — quick retry in 1.5s...", flush=True)
                 time.sleep(1.5)
                 continue
-            raise RuntimeError(f"{label} API error: {e}")
+            raise RuntimeError(f"{label} API HTTP {e.code}: {err_body}")
+        except (urllib.error.URLError, TimeoutError, socket.timeout, ConnectionError, BrokenPipeError, ssl.SSLError, http.client.HTTPException) as e:
+            if attempt < len(net_waits):
+                w = net_waits[attempt]
+                print(f"  [i] {label} connection glitch ({str(e)[:70]}) — retrying in {w:.1f}s ({attempt + 1}/{len(net_waits)})...", flush=True)
+                time.sleep(w)
+                continue
+            raise RuntimeError(f"{label} network error after retries: {str(e)[:90]}")
         except Exception as e:
             raise RuntimeError(f"{label} API error: {e}")
 
@@ -1064,15 +1074,16 @@ def main():
     for step in range(1, max_steps + 1):
         steps_used = step
         resp = None
-        for _fb_try in range(5):
+        for _fb_try in range(8):
             try:
                 resp = call_llm(api_base, api_key, model, active_msgs, provider=provider)
                 break
             except Exception as e:
                 err_s = str(e)
                 is_missing = ("HTTP 404" in err_s or "model_not_found" in err_s)
-                is_overload = ("HTTP 503" in err_s or "HTTP 504" in err_s or "UNAVAILABLE" in err_s or "high demand" in err_s.lower())
+                is_overload = ("HTTP 500" in err_s or "HTTP 502" in err_s or "HTTP 503" in err_s or "HTTP 504" in err_s or "UNAVAILABLE" in err_s or "high demand" in err_s.lower())
                 is_rate = ("HTTP 429" in err_s or "rate_limit" in err_s.lower())
+                is_net = ("network error" in err_s.lower() or "connection" in err_s.lower() or "timed out" in err_s.lower())
                 if is_missing or is_overload:
                     failed_models.add((provider, model))
                     alt = next_alt_model(model, is_overload=is_overload)
@@ -1081,11 +1092,16 @@ def main():
                         print(f"  [i] Model '{model}' {why} — auto-switching to '{alt}' (save: tbrowser agent model {alt})", flush=True)
                         model = alt
                         continue
-                if (is_missing or is_overload or is_rate) and not alt_switched and alt_api_key and alt_provider:
+                if (is_missing or is_overload or is_rate or is_net) and not alt_switched and alt_api_key and alt_provider:
                     old_lbl = f"{provider}/{model}"
                     provider, api_key, model, api_base = alt_provider, alt_api_key, alt_model, alt_base
                     alt_switched = True
-                    print(f"  [i] Provider '{old_lbl}' exhausted — auto-failover to {provider}/{model}!", flush=True)
+                    print(f"  [i] Provider '{old_lbl}' had error ({err_s[:60]}) — auto-failover to {provider}/{model}!", flush=True)
+                    continue
+                if is_overload and failed_models and _fb_try < 6:
+                    failed_models.clear()
+                    print("  [i] All models briefly busy — waiting 2.5s & retrying...", flush=True)
+                    _t_mod.sleep(2.5)
                     continue
                 print(f"[!] {err_s}", file=sys.stderr)
                 if executed_digest:

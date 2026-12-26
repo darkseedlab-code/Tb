@@ -24,7 +24,8 @@ object TermuxCliRootAgent {
     echo "      Colors: White=AI thinking/output | Green=normal commands | Red=ROOT commands (y/n!)"
     echo "      Tools : run_shell, run_root, read_file, write_file, edit_file (diff), list_dir,"
     echo "              search_files, glob_files, fetch_url, undo_last_edit (auto checkpoints!)"
-    echo "      --yes-all | --yes | -y        Auto-run non-root tools; ROOT STILL asks [y/N/q] EVERY time!"
+    echo "      --yes-all | --allow-root      Auto-run non-root AND root commands (red display + brick-guard!)"
+    echo "      --yes | -y                    Auto-run non-root only; ROOT still asks [y/N/q] EVERY time"
     echo "      --provider <gemini|groq>      Pick AI provider (or shorthand: --gemini | --groq)"
     echo "      --model <model_id>            Model override (gemini-4-hydrogen | openai/gpt-oss-120b)"
     echo "      --session <name>              Separate /tmp memory workspace (default: default)"
@@ -114,6 +115,7 @@ _tb_run_root_agent() {
     local _ra_provider_req=""
     local _ra_steps="14"
     local _ra_yes="0"
+    local _ra_yes_root="0"
     local _ra_noexec="0"
     local _ra_new="0"
     local _ra_repl="0"
@@ -135,7 +137,8 @@ _tb_run_root_agent() {
             --cwd=*) _ra_cwd="${d}{1#*=}"; shift ;;
             --steps) _ra_steps="${d}2"; shift 2 2>/dev/null || shift ;;
             --steps=*) _ra_steps="${d}{1#*=}"; shift ;;
-            --yes|-y|--yes-all|--allow-privileged) _ra_yes="1"; shift ;;
+            --yes|-y) _ra_yes="1"; shift ;;
+            --yes-all|--allow-privileged|--allow-root) _ra_yes="1"; _ra_yes_root="1"; shift ;;
             --no-exec|--plan) _ra_noexec="1"; shift ;;
             --new|--fresh) _ra_new="1"; shift ;;
             --repl|--chat) _ra_repl="1"; shift ;;
@@ -215,12 +218,13 @@ _tb_run_root_agent() {
     TB_RA_CWD="${d}_ra_cwd" \
     TB_RA_STEPS="${d}_ra_steps" \
     TB_RA_YES="${d}_ra_yes" \
+    TB_RA_YES_ROOT="${d}_ra_yes_root" \
     TB_RA_NOEXEC="${d}_ra_noexec" \
     TB_RA_NEW="${d}_ra_new" \
     TB_RA_REPL="${d}_ra_repl" \
     TB_RA_BLOCKED_PORT="${d}{PORT:-8765}" \
     python3 -c 'import os; exec(compile(os.fdopen(3, "r", encoding="utf-8").read(), "<tbrowser-root-agent>", "exec"))' 3<<'TBROOTAGENTPY'
-import datetime, difflib, fnmatch, json, os, re, shutil, subprocess, sys, time, urllib.error, urllib.parse, urllib.request
+import datetime, difflib, fnmatch, http.client, json, os, re, shutil, socket, ssl, subprocess, sys, time, urllib.error, urllib.parse, urllib.request
 
 NO_COLOR = os.environ.get("NO_COLOR", "") == "1"
 
@@ -269,6 +273,9 @@ GEMINI_FALLBACK_PRIORITY = [
     "gemini-4-hydrogen",
     "gemini-3.5-flash-lite",
     "gemini-3.8-flash",
+    "gemini-2.5-flash",
+    "gemini-2.5-flash-lite",
+    "gemini-2.0-flash",
 ]
 
 MAX_HISTORY = 48
@@ -686,15 +693,24 @@ def load_project_context(cwd):
             pass
     return "\n\n".join(parts)
 
-def print_header(provider, model, cwd, uid, session, hist_path, auto_yes, no_exec, has_alt, repl_mode):
-    mode = "REPL" if repl_mode else ("PLAN-ONLY" if no_exec else ("AUTO NON-ROOT | ROOT=Y/N" if auto_yes else "INTERACTIVE | ROOT=Y/N"))
+def print_header(provider, model, cwd, uid, session, hist_path, auto_yes, auto_root, no_exec, has_alt, repl_mode):
+    if repl_mode:
+        mode = "REPL (AUTO-ROOT)" if auto_root else "REPL"
+    elif no_exec:
+        mode = "PLAN-ONLY"
+    elif auto_root:
+        mode = "AUTO-ALL | BRICK-GUARD ON"
+    elif auto_yes:
+        mode = "AUTO NON-ROOT | ROOT=Y/N"
+    else:
+        mode = "INTERACTIVE | ROOT=Y/N"
     failover = "ON" if has_alt else "same-provider"
     print(dim("╭──────────────────────────────────────────────────────────────╮"))
     print(dim("│ ") + white_bold("OPENCODE ROOT AGENT ULTRA") + dim(" • 0% tbrowser • ") + red_bold("ROOT GUARD ON") + dim("     │"))
     print(dim("│ ") + dim("provider: ") + white(provider) + dim("  model: ") + white(model) + dim("  failover: ") + cyan(failover))
     print(dim("│ ") + dim("cwd: ") + white(cwd) + dim("  uid: ") + (red_bold(str(uid)) if uid == 0 else green(str(uid))) + dim("  mode: ") + white(mode))
     print(dim("│ ") + dim("session: ") + white(session) + dim("  memory: ") + dim(hist_path))
-    print(dim("│ ") + dim("tools: ") + cyan("10 OpenCode tools") + dim(" | ") + white("AI") + dim(" / ") + green("shell") + dim(" / ") + red_bold("root(y/n)"))
+    print(dim("│ ") + dim("tools: ") + cyan("10 OpenCode tools") + dim(" | ") + white("AI") + dim(" / ") + green("shell") + dim(" / ") + red_bold("root"))
     print(dim("╰──────────────────────────────────────────────────────────────╯"))
 
 def print_ai_thinking(text):
@@ -798,6 +814,18 @@ def pick_fallback_model(models, failed_model, provider):
             return pref
     return chat[0]
 
+def _short_net_err(exc):
+    s = str(exc)
+    if isinstance(exc, (socket.timeout, TimeoutError)) or "timed out" in s.lower():
+        return "timed out"
+    if isinstance(exc, http.client.RemoteDisconnected) or "remotedisconnected" in s.lower():
+        return "server closed connection"
+    if isinstance(exc, ConnectionResetError) or "reset by peer" in s.lower():
+        return "connection reset"
+    if isinstance(exc, ssl.SSLError):
+        return "TLS/SSL glitch"
+    return s[:90] or type(exc).__name__
+
 def call_llm(api_base, api_key, model, messages, provider):
     label = "Gemini" if provider == "gemini" else "Groq"
     url = api_base.rstrip("/") + "/chat/completions"
@@ -809,19 +837,21 @@ def call_llm(api_base, api_key, model, messages, provider):
         "temperature": 0.2,
     }
     body_bytes = json.dumps(payload).encode("utf-8")
-    for attempt in range(4):
+    net_waits = [1.5, 3.0, 5.5, 8.5]
+    for attempt in range(5):
         req = urllib.request.Request(
             url,
             data=body_bytes,
             headers={
                 "Authorization": f"Bearer {api_key}",
                 "Content-Type": "application/json",
-                "User-Agent": "opencode-root-agent/8.0",
+                "Connection": "close",
+                "User-Agent": "opencode-root-agent/8.1",
             },
             method="POST",
         )
         try:
-            with urllib.request.urlopen(req, timeout=90) as resp:
+            with urllib.request.urlopen(req, timeout=75) as resp:
                 return json.loads(resp.read().decode("utf-8"))
         except urllib.error.HTTPError as e:
             err_body = ""
@@ -834,15 +864,60 @@ def call_llm(api_base, api_key, model, messages, provider):
                 print(white(f"  [i] {label} 429 rate limit — waiting {wait_s:.1f}s & retrying ({attempt + 1}/3)..."), flush=True)
                 time.sleep(wait_s)
                 continue
-            raise RuntimeError(f"{label} API HTTP {e.code}: {err_body}")
-        except (urllib.error.URLError, TimeoutError, ConnectionResetError) as e:
-            if attempt < 2:
-                print(white(f"  [i] {label} transient network error — retrying ({attempt + 1}/2)..."), flush=True)
+            if e.code in (500, 502, 503, 504) and attempt < 1:
+                print(white(f"  [i] {label} HTTP {e.code} hiccup — quick retry in 1.5s..."), flush=True)
                 time.sleep(1.5)
                 continue
-            raise RuntimeError(f"{label} API error: {e}")
+            raise RuntimeError(f"{label} API HTTP {e.code}: {err_body}")
+        except (urllib.error.URLError, TimeoutError, socket.timeout, ConnectionError, BrokenPipeError, ssl.SSLError, http.client.HTTPException) as e:
+            if attempt < len(net_waits):
+                w = net_waits[attempt]
+                print(white(f"  [i] {label} connection glitch ({_short_net_err(e)}) — retrying in {w:.1f}s ({attempt + 1}/{len(net_waits)})..."), flush=True)
+                time.sleep(w)
+                continue
+            raise RuntimeError(f"{label} network error after retries: {_short_net_err(e)}")
         except Exception as e:
             raise RuntimeError(f"{label} API error: {e}")
+
+CURL_METER_LINE_RE = re.compile(
+    r"^\s*(?:% Total\s+% Received|Dload\s+Upload|\d+\s+[0-9.kKmMgG]+\s+\d+\s+[0-9.kKmMgG]+.*(?:--:--:--|\d+:\d+:\d+))\s*"
+)
+
+def clean_shell_output(raw, limit=MAX_TOOL_OUT_CHARS):
+    if not raw:
+        return "(no output)"
+    # Collapse carriage-return updates per line (keep final frame)
+    lines = []
+    for ln in raw.splitlines():
+        if "\r" in ln:
+            parts = [p for p in ln.split("\r") if p.strip()]
+            ln = parts[-1] if parts else ""
+        lines.append(ln)
+    # Strip verbose curl progress meter spam so final output (e.g. 'Success') stays visible
+    kept = []
+    meter_count = 0
+    for ln in lines:
+        if CURL_METER_LINE_RE.match(ln):
+            meter_count += 1
+            continue
+        kept.append(ln)
+    if meter_count > 0 and kept:
+        cleaned = "\n".join(kept).strip()
+        if cleaned:
+            raw = f"[curl progress omitted]\n{cleaned}"
+        else:
+            raw = "\n".join(lines[-3:]).strip()
+    else:
+        raw = "\n".join(lines).strip()
+    if not raw:
+        return "(no output)"
+    if len(raw) <= limit:
+        return raw
+    # Preserve BOTH head and tail so final status ('Success' / error) is never chopped off!
+    head_n = int(limit * 0.35)
+    tail_n = limit - head_n
+    omitted = len(raw) - limit
+    return f"{raw[:head_n]}\n... [omitted {omitted} chars in middle] ...\n{raw[-tail_n:]}"
 
 def exec_shell_cmd(command, cwd, as_root=False):
     t0 = time.time()
@@ -864,14 +939,14 @@ def exec_shell_cmd(command, cwd, as_root=False):
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             text=True,
-            timeout=90,
+            timeout=120,
             shell=False,
         )
         ms = int((time.time() - t0) * 1000)
         out = proc.stdout or ""
-        return proc.returncode, clip_text(out.strip() or "(no output)"), ms
+        return proc.returncode, clean_shell_output(out), ms
     except subprocess.TimeoutExpired:
-        return 124, "Command timed out after 90s", int((time.time() - t0) * 1000)
+        return 124, "Command timed out after 120s", int((time.time() - t0) * 1000)
     except Exception as e:
         return 1, f"Execution error: {e}", int((time.time() - t0) * 1000)
 
@@ -1101,6 +1176,7 @@ class AgentState:
         if not os.path.isdir(self.cwd):
             self.cwd = os.getcwd()
         self.auto_yes = os.environ.get("TB_RA_YES", "0") == "1"
+        self.auto_root = os.environ.get("TB_RA_YES_ROOT", "0") == "1"
         self.no_exec = os.environ.get("TB_RA_NOEXEC", "0") == "1"
         self.reset = os.environ.get("TB_RA_NEW", "0") == "1"
         self.blocked_port = os.environ.get("TB_RA_BLOCKED_PORT", "8765").strip() or "8765"
@@ -1113,6 +1189,7 @@ class AgentState:
         self.log_path = os.path.join(self.tmp_dir, f"tbrowser_root_agent_prompts_{self.session}.log")
         self.data = load_history(self.hist_path, self.session, self.reset)
         self.total_tokens = 0
+        self.models_cache = {}
 
     def switch_to_alt_provider(self):
         if not self.alt_api_key or not self.alt_provider:
@@ -1146,7 +1223,8 @@ def run_turn(st, prompt):
     active_msgs.append({"role": "user", "content": prompt})
 
     executed_digest = []
-    failed_keys = set()
+    missing_keys = set()
+    overloaded_keys = set()
     alt_switched = False
     turn_tokens = 0
     steps_used = 0
@@ -1157,39 +1235,58 @@ def run_turn(st, prompt):
 
     def next_alt_model(is_overload=False):
         prio = GEMINI_FALLBACK_PRIORITY if st.provider == "gemini" else GROQ_FALLBACK_PRIORITY
+        banned = missing_keys | overloaded_keys
+        if st.provider not in st.models_cache:
+            st.models_cache[st.provider] = fetch_available_models(st.api_base, st.api_key)
+        avail_all = st.models_cache[st.provider]
+        if avail_all:
+            cands = [m for m in avail_all if (st.provider, m) not in banned]
+            picked = pick_fallback_model(cands, st.model, st.provider)
+            if picked:
+                return picked
         if is_overload:
             for cand in prio:
-                if cand != st.model and (st.provider, cand) not in failed_keys:
+                if cand != st.model and (st.provider, cand) not in banned:
                     return cand
-        avail = [m for m in fetch_available_models(st.api_base, st.api_key) if (st.provider, m) not in failed_keys]
-        return pick_fallback_model(avail, st.model, st.provider)
+        return None
 
     for step in range(1, st.max_steps + 1):
         steps_used = step
         resp = None
-        for _fb_try in range(5):
+        for _fb_try in range(8):
             try:
                 resp = call_llm(st.api_base, st.api_key, st.model, active_msgs, st.provider)
                 break
             except Exception as e:
                 err_s = str(e)
                 is_missing = ("HTTP 404" in err_s or "model_not_found" in err_s)
-                is_overload = ("HTTP 503" in err_s or "HTTP 504" in err_s or "UNAVAILABLE" in err_s or "high demand" in err_s.lower())
+                is_overload = ("HTTP 500" in err_s or "HTTP 502" in err_s or "HTTP 503" in err_s or "HTTP 504" in err_s or "UNAVAILABLE" in err_s or "high demand" in err_s.lower())
                 is_rate = ("HTTP 429" in err_s or "rate_limit" in err_s.lower())
+                is_net = ("network error" in err_s.lower() or "connection" in err_s.lower() or "timed out" in err_s.lower())
                 if is_missing or is_overload:
-                    failed_keys.add((st.provider, st.model))
+                    if is_missing:
+                        missing_keys.add((st.provider, st.model))
+                    else:
+                        overloaded_keys.add((st.provider, st.model))
                     alt = next_alt_model(is_overload=is_overload)
-                    if alt and (st.provider, alt) not in failed_keys:
+                    if alt and (st.provider, alt) not in (missing_keys | overloaded_keys):
                         why = "overloaded (503/504)" if is_overload else "unavailable (404)"
                         print(white(f"  [i] Model '{st.model}' {why} — switching to '{alt}'"), flush=True)
                         st.model = alt
                         continue
-                if (is_missing or is_overload or is_rate) and not alt_switched and st.alt_api_key:
+                if (is_missing or is_overload or is_rate or is_net) and not alt_switched and st.alt_api_key:
                     old_label = f"{st.provider}/{st.model}"
                     if st.switch_to_alt_provider():
                         alt_switched = True
-                        print(yellow(f"  [i] Provider '{old_label}' exhausted — auto-failover to {st.provider}/{st.model}!"), flush=True)
+                        overloaded_keys.clear()
+                        print(yellow(f"  [i] Provider '{old_label}' had error ({err_s[:60]}) — auto-failover to {st.provider}/{st.model}!"), flush=True)
                         continue
+                if is_overload and overloaded_keys and _fb_try < 6:
+                    # Cooldown retry once before giving up if provider models are transiently saturated
+                    overloaded_keys.clear()
+                    print(white("  [i] All models briefly busy — waiting 2.5s & retrying..."), flush=True)
+                    time.sleep(2.5)
+                    continue
                 print(red_bold(f"[!] {err_s}"), file=sys.stderr)
                 if executed_digest:
                     partial = f"Stopped early ({err_s[:160]}).\n[Actions this turn: " + " ; ".join(executed_digest) + "]"
@@ -1303,27 +1400,30 @@ def run_turn(st, prompt):
                     continue
 
                 if is_root_cmd:
-                    # MANDATORY y/n confirmation for EVERY root command — ignores --yes-all!
-                    ans = prompt_interactive(red_bold("│  Allow ROOT command? [y/N/q]: "))
-                    if ans is None:
-                        print(red("└─ ⛔ Non-interactive shell: ROOT command skipped (requires interactive y/n)."))
-                        executed_digest.append(f"ROOT_SKIPPED_NONINTERACTIVE `{cmd_str[:80]}`")
-                        active_msgs.append({"role": "tool", "tool_call_id": tc_id, "content": "SKIPPED: root command ALWAYS requires interactive y/n approval from the user."})
-                        continue
-                    ans_norm = ans.strip().lower()
-                    if ans_norm == "q":
-                        print(red("└─ Cancelled by user."))
-                        aborted = True
-                        active_msgs.append({"role": "tool", "tool_call_id": tc_id, "content": "User cancelled execution."})
-                        break
-                    if ans_norm not in ("y", "yes"):
-                        print(red("└─ ⊘ Declined by user (not executed)."))
-                        executed_digest.append(f"ROOT_DECLINED `{cmd_str[:80]}`")
-                        active_msgs.append({"role": "tool", "tool_call_id": tc_id, "content": "User declined to run this root command."})
-                        continue
+                    if st.auto_root:
+                        print(red_bold("│  [AUTO-ROOT --yes-all] Executing root command automatically..."))
+                    else:
+                        # Without --yes-all, ALWAYS require interactive y/n for EVERY root command
+                        ans = prompt_interactive(red_bold("│  Allow ROOT command? [y/N/q]: "))
+                        if ans is None:
+                            print(red("└─ ⛔ Non-interactive shell: ROOT command skipped (use --yes-all to auto-run root, or run interactively)."))
+                            executed_digest.append(f"ROOT_SKIPPED_NONINTERACTIVE `{cmd_str[:80]}`")
+                            active_msgs.append({"role": "tool", "tool_call_id": tc_id, "content": "SKIPPED: root command requires interactive y/n approval or --yes-all."})
+                            continue
+                        ans_norm = ans.strip().lower()
+                        if ans_norm == "q":
+                            print(red("└─ Cancelled by user."))
+                            aborted = True
+                            active_msgs.append({"role": "tool", "tool_call_id": tc_id, "content": "User cancelled execution."})
+                            break
+                        if ans_norm not in ("y", "yes"):
+                            print(red("└─ ⊘ Declined by user (not executed)."))
+                            executed_digest.append(f"ROOT_DECLINED `{cmd_str[:80]}`")
+                            active_msgs.append({"role": "tool", "tool_call_id": tc_id, "content": "User declined to run this root command."})
+                            continue
                     rc, out, ms = exec_shell_cmd(cmd_str, st.cwd, as_root=(not escalated))
                     print(red(f"└─ exit {rc} ({ms}ms):"))
-                    for line in clip_text(out, 1500).splitlines():
+                    for line in clean_shell_output(out, 1600).splitlines():
                         print(white(f"   {line}"))
                     executed_digest.append(f"ROOT `{cmd_str[:80]}` (rc={rc})")
                     active_msgs.append({"role": "tool", "tool_call_id": tc_id, "content": f"EXIT_CODE={rc}\nOUTPUT:\n{out}"})
@@ -1348,7 +1448,7 @@ def run_turn(st, prompt):
                             continue
                     rc, out, ms = exec_shell_cmd(cmd_str, st.cwd, as_root=False)
                     print(green(f"└─ exit {rc} ({ms}ms):"))
-                    for line in clip_text(out, 1500).splitlines():
+                    for line in clean_shell_output(out, 1600).splitlines():
                         print(white(f"   {line}"))
                     executed_digest.append(f"SHELL `{cmd_str[:80]}` (rc={rc})")
                     active_msgs.append({"role": "tool", "tool_call_id": tc_id, "content": f"EXIT_CODE={rc}\nOUTPUT:\n{out}"})
@@ -1542,7 +1642,7 @@ def main():
     repl_mode = force_repl or (not prompt)
     uid = os.geteuid() if hasattr(os, "geteuid") else -1
 
-    print_header(st.provider, st.model, st.cwd, uid, st.session, st.hist_path, st.auto_yes, st.no_exec, bool(st.alt_api_key), repl_mode)
+    print_header(st.provider, st.model, st.cwd, uid, st.session, st.hist_path, st.auto_yes, st.auto_root, st.no_exec, bool(st.alt_api_key), repl_mode)
 
     if repl_mode:
         if not prompt and not sys.stdin.isatty():
@@ -1560,7 +1660,7 @@ TBROOTAGENTPY
     }
 
     fun generateRootAgentCaseBlock(): String {
-        return """    # ===== [22] Standalone OpenCode Root Agent ULTRA (0% tbrowser server, y/n root gate!) =====
+        return """    # ===== [22] Standalone OpenCode Root Agent ULTRA (0% tbrowser server!) =====
     -r|--root-agent|-ra)
         _tb_run_root_agent "${'$'}@"
         exit ${'$'}?

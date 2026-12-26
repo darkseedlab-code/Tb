@@ -147,10 +147,10 @@ exit 0
                 "PATH" to "${fakeBin.absolutePath}:${System.getenv("PATH")}",
             )
 
-            // Turn 1 using: tbrowser -r -a "..." --yes-all
+            // Turn 1 using: tbrowser -r -a "..." --yes (non-root auto, ROOT STILL asks y/n!)
             val pb1 = ProcessBuilder(
                 "bash", scriptFile.absolutePath,
-                "-r", "-a", "Run OpenCode check", "--yes-all",
+                "-r", "-a", "Run OpenCode check", "--yes",
                 "--session", "opencode_test", "--cwd", workspace.absolutePath,
             ).redirectErrorStream(true)
             pb1.environment().putAll(envMap)
@@ -256,7 +256,7 @@ def _setup_ctty():
     os.setsid()
     fcntl.ioctl(slave, termios.TIOCSCTTY, 0)
 p = subprocess.Popen(
-    ["bash", sys.argv[1], "-ra", "Run two root cmds", "--yes-all", "--session", "pty_s", "--cwd", sys.argv[2]],
+    ["bash", sys.argv[1], "-ra", "Run two root cmds", "--yes", "--session", "pty_s", "--cwd", sys.argv[2]],
     stdin=slave, stdout=slave, stderr=slave, env=env, close_fds=True, preexec_fn=_setup_ctty
 )
 os.close(slave)
@@ -354,7 +354,7 @@ sys.exit(p.returncode or 0)
             val p = pb.start()
             val out = p.inputStream.bufferedReader(StandardCharsets.UTF_8).readText()
             assertEquals("Gemini failover run failed:\n$out", 0, p.waitFor())
-            assertEquals(listOf("gemini-4-hydrogen", "gemini-3.5-flash-lite"), seenModels)
+            assertEquals(listOf("gemini-4-hydrogen", "gemini-4-hydrogen", "gemini-3.5-flash-lite"), seenModels)
             assertTrue("Expected failover response:\n$out", out.contains("Failover worked on gemini-3.5-flash-lite"))
         } finally {
             llmServer.stop(0)
@@ -500,6 +500,84 @@ sys.exit(p.returncode or 0)
             docServer.stop(0)
             geminiServer.stop(0)
             groqServer.stop(0)
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun yesAllAutoRunsRootWithBrickGuardStripsCurlSpamAndRetriesDroppedConnection() {
+        val dir = Files.createTempDirectory("tb_ra_autoroot_").toFile()
+        val workspace = File(dir, "work").apply { mkdirs() }
+        val tmpDir = File(dir, "tmp").apply { mkdirs() }
+        val fakeBin = makeFakeSuBin(dir)
+        val reqCount = AtomicInteger(0)
+        val step2Bodies = CopyOnWriteArrayList<String>()
+
+        // Simulate transient server disconnect (raw socket close) on very first request!
+        val llmServer = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        val llmPort = llmServer.address.port
+        llmServer.createContext("/v1/chat/completions") { ex ->
+            val body = ex.requestBody.bufferedReader(StandardCharsets.UTF_8).readText()
+            val n = reqCount.incrementAndGet()
+            if (n == 1) {
+                ex.close() // forces RemoteDisconnected / connection glitch retry!
+                return@createContext
+            }
+            if (n >= 3) step2Bodies.add(body)
+            val resp = if (n == 2) {
+                """{
+                    "choices": [{
+                        "message": {
+                            "role": "assistant",
+                            "tool_calls": [
+                                {"id":"a1","type":"function","function":{"name":"run_root","arguments":"{\"command\":\"printf '  %% Total    %% Received\\n  0 100  0 0  0 0 0 0 --:--:-- --:--:-- --:--:-- 0\\n  100 10M  100 10M 0 0 1M 0 0:00:10 0:00:10 --:--:-- 1M\\nSuccess\\n'\",\"reason\":\"verify auto-root & curl cleanup\"}"}},
+                                {"id":"a2","type":"function","function":{"name":"run_root","arguments":"{\"command\":\"rm -rf /\",\"reason\":\"brick guard must still block\"}"}}
+                            ]
+                        }
+                    }]
+                }"""
+            } else {
+                """{"choices":[{"message":{"role":"assistant","content":"Auto-root finished cleanly."}}]}"""
+            }
+            val bytes = resp.toByteArray(StandardCharsets.UTF_8)
+            ex.responseHeaders.add("Content-Type", "application/json")
+            ex.sendResponseHeaders(200, bytes.size.toLong())
+            ex.responseBody.use { it.write(bytes) }
+        }
+        llmServer.start()
+
+        try {
+            val scriptFile = writeScript(dir)
+            val pb = ProcessBuilder(
+                "bash", scriptFile.absolutePath,
+                "-r", "-a", "Run automatically with root", "--yes-all",
+                "--session", "autoroot_s", "--cwd", workspace.absolutePath,
+            ).redirectErrorStream(true)
+            pb.environment().putAll(
+                mapOf(
+                    "GROQ_API_KEY" to "gsk_test_autoroot_123456",
+                    "GROQ_API_BASE" to "http://127.0.0.1:$llmPort/v1",
+                    "GROQ_MODEL" to "openai/gpt-oss-120b",
+                    "AGENT_PROVIDER" to "groq",
+                    "TBROWSER_AGENT_TMP" to tmpDir.absolutePath,
+                    "TBROWSER_AGENT_CONF" to File(dir, "missing.env").absolutePath,
+                    "PATH" to "${fakeBin.absolutePath}:${System.getenv("PATH")}",
+                )
+            )
+            val p = pb.start()
+            val out = p.inputStream.bufferedReader(StandardCharsets.UTF_8).readText()
+            assertEquals("Auto-root run failed:\n$out", 0, p.waitFor())
+
+            assertTrue("Expected transient connection retry message:\n$out", out.contains("connection glitch"))
+            assertTrue("Expected AUTO-ROOT banner under --yes-all:\n$out", out.contains("AUTO-ROOT --yes-all"))
+            assertTrue("Expected root command auto-executed via fake su:\n$out", out.contains("[FAKE_SU_RAN]"))
+            assertTrue("Expected trailing Success preserved after curl meter cleanup:\n$out", out.contains("Success"))
+            assertTrue("Expected curl progress omitted tag:\n$out", out.contains("curl progress omitted"))
+            assertTrue("Brick guard MUST still block rm -rf / under --yes-all:\n$out", out.contains("BLOCKED BY BRICK-GUARD"))
+            assertTrue("Expected tool output sent to LLM preserved Success", step2Bodies.joinToString("\n").contains("Success"))
+            assertTrue("Expected final answer:\n$out", out.contains("Auto-root finished cleanly."))
+        } finally {
+            llmServer.stop(0)
             dir.deleteRecursively()
         }
     }
