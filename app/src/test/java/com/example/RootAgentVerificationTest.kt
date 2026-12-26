@@ -354,8 +354,8 @@ sys.exit(p.returncode or 0)
             val p = pb.start()
             val out = p.inputStream.bufferedReader(StandardCharsets.UTF_8).readText()
             assertEquals("Gemini failover run failed:\n$out", 0, p.waitFor())
-            assertEquals(listOf("gemini-4-hydrogen", "gemini-4-hydrogen", "gemini-3.5-flash-lite"), seenModels)
-            assertTrue("Expected failover response:\n$out", out.contains("Failover worked on gemini-3.5-flash-lite"))
+            assertEquals(listOf("gemini-4-hydrogen", "gemini-4-hydrogen", "gemini-2.5-flash"), seenModels)
+            assertTrue("Expected failover response:\n$out", out.contains("Failover worked on gemini-2.5-flash"))
         } finally {
             llmServer.stop(0)
             dir.deleteRecursively()
@@ -576,6 +576,131 @@ sys.exit(p.returncode or 0)
             assertTrue("Brick guard MUST still block rm -rf / under --yes-all:\n$out", out.contains("BLOCKED BY BRICK-GUARD"))
             assertTrue("Expected tool output sent to LLM preserved Success", step2Bodies.joinToString("\n").contains("Success"))
             assertTrue("Expected final answer:\n$out", out.contains("Auto-root finished cleanly."))
+        } finally {
+            llmServer.stop(0)
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun antiHallucinationGuardHealsPoisonedHistoryAndForcesRealToolCall() {
+        val dir = Files.createTempDirectory("tb_ra_antihall_").toFile()
+        val workspace = File(dir, "work").apply { mkdirs() }
+        val tmpDir = File(dir, "tmp").apply { mkdirs() }
+        val capturedBodies = CopyOnWriteArrayList<String>()
+        val capturedModels = CopyOnWriteArrayList<String>()
+        val turn = AtomicInteger(0)
+
+        // Pre-seed a poisoned /tmp history containing old fake receipts + huge padding
+        val hugePad = "X".repeat(6000)
+        val histFile = File(tmpDir, "tbrowser_root_agent_history_heal_s.json")
+        histFile.writeText(
+            """{
+              "session": "heal_s",
+              "messages": [
+                {"role": "user", "content": "old huge msg $hugePad", "ts": "2026-12-26T00:00:00Z"},
+                {"role": "assistant", "content": "Done!\n[Actions this turn: SHELL fake_poison_cmd (rc=0)]", "ts": "2026-12-26T00:00:01Z"}
+              ]
+            }""",
+            StandardCharsets.UTF_8,
+        )
+
+        val llmServer = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        val llmPort = llmServer.address.port
+        llmServer.createContext("/v1beta/openai/chat/completions") { ex ->
+            val body = ex.requestBody.bufferedReader(StandardCharsets.UTF_8).readText()
+            capturedBodies.add(body)
+            val m = Regex("\"model\"\\s*:\\s*\"([^\"]+)\"").find(body)?.groupValues?.get(1) ?: ""
+            capturedModels.add(m)
+            val n = turn.incrementAndGet()
+            val resp = when (n) {
+                // Step 1: hallucinated text-only completion with fake receipt (NO tool_calls!)
+                1 -> """{
+                    "usage": {"prompt_tokens": 200, "completion_tokens": 80, "total_tokens": 280},
+                    "choices": [{
+                        "message": {
+                            "role": "assistant",
+                            "content": "Maine live execute kar diya hai!\n[Actions this turn: SHELL java -jar APKEditor.jar (rc=0)]"
+                        }
+                    }]
+                }"""
+                // Step 2: after guard forces tool_choice="required", emit a REAL run_shell tool call
+                2 -> """{
+                    "usage": {"prompt_tokens": 240, "completion_tokens": 40, "total_tokens": 280},
+                    "choices": [{
+                        "message": {
+                            "role": "assistant",
+                            "tool_calls": [
+                                {"id":"rs1","type":"function","function":{"name":"run_shell","arguments":"{\"command\":\"echo REAL_EXEC_OK\",\"reason\":\"verify real execution\"}"}}
+                            ]
+                        }
+                    }]
+                }"""
+                else -> """{
+                    "usage": {"prompt_tokens": 260, "completion_tokens": 30, "total_tokens": 290},
+                    "choices": [{
+                        "message": {
+                            "role": "assistant",
+                            "content": "Verified real command finished."
+                        }
+                    }]
+                }"""
+            }
+            val bytes = resp.toByteArray(StandardCharsets.UTF_8)
+            ex.responseHeaders.add("Content-Type", "application/json")
+            ex.sendResponseHeaders(200, bytes.size.toLong())
+            ex.responseBody.use { it.write(bytes) }
+        }
+        llmServer.start()
+
+        try {
+            val scriptFile = writeScript(dir)
+            val pb = ProcessBuilder(
+                "bash", scriptFile.absolutePath,
+                "-r", "-a", "Run echo REAL_EXEC_OK right now", "--gemini", "--yes-all",
+                "--session", "heal_s", "--cwd", workspace.absolutePath,
+            ).redirectErrorStream(true)
+            pb.environment().putAll(
+                mapOf(
+                    "GEMINI_API_KEY" to "AQ_test_heal_123456",
+                    "GEMINI_API_BASE" to "http://127.0.0.1:$llmPort/v1beta/openai",
+                    "GEMINI_MODEL" to "gemini-3.5-flash-lite",
+                    "TBROWSER_AGENT_TMP" to tmpDir.absolutePath,
+                    "TBROWSER_AGENT_CONF" to File(dir, "missing.env").absolutePath,
+                )
+            )
+            val p = pb.start()
+            val out = p.inputStream.bufferedReader(StandardCharsets.UTF_8).readText()
+            assertEquals("Anti-hallucination run failed:\n$out", 0, p.waitFor())
+
+            // 1. Old poisoned receipt MUST be stripped from LLM request #1
+            assertFalse(
+                "Old poisoned [Actions this turn: ...] must NOT leak into LLM request #1:\n${capturedBodies[0]}",
+                capturedBodies[0].contains("fake_poison_cmd"),
+            )
+            // 2. Old 6000-char padding must be trimmed under context cap
+            assertFalse(
+                "Huge old padding should be truncated in context window",
+                capturedBodies[0].contains("X".repeat(2500)),
+            )
+            // 3. Guard must intercept hallucinated reply and force tool_choice="required" on request #2
+            assertTrue("Expected guard intercept banner:\n$out", out.contains("Guard intercepted text-only reply"))
+            assertTrue(
+                "Expected request #2 to enforce tool_choice=required:\n${capturedBodies[1]}",
+                capturedBodies[1].contains("\"tool_choice\": \"required\"") || capturedBodies[1].contains("\"tool_choice\":\"required\""),
+            )
+            assertTrue("Expected corrective CRITICAL ERROR system msg in request #2", capturedBodies[1].contains("CRITICAL ERROR: You made ZERO tool calls!"))
+
+            // 4. Real command must actually execute with live streaming & verified footer
+            assertTrue("Expected [streaming live] indicator:\n$out", out.contains("[streaming live]"))
+            assertTrue("Expected REAL_EXEC_OK output:\n$out", out.contains("REAL_EXEC_OK"))
+            assertTrue("Expected Verified: 1 real (1 shell) footer:\n$out", out.contains("Verified: 1 real (1 shell)"))
+            assertFalse("Fake APKEditor receipt must NOT appear in output:\n$out", out.contains("[Actions this turn: SHELL java -jar APKEditor.jar"))
+
+            // 5. Persisted JSON history must keep 'actions' separate from 'content'
+            val savedJson = histFile.readText(StandardCharsets.UTF_8)
+            assertTrue("Expected separate 'actions' JSON array:\n$savedJson", savedJson.contains("\"actions\":"))
+            assertFalse("Final persisted assistant content must NOT contain [Actions this turn:]:\n$savedJson", savedJson.contains("APKEditor.jar"))
         } finally {
             llmServer.stop(0)
             dir.deleteRecursively()

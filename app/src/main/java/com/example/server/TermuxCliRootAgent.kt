@@ -271,14 +271,16 @@ GROQ_FALLBACK_PRIORITY = [
 ]
 GEMINI_FALLBACK_PRIORITY = [
     "gemini-4-hydrogen",
-    "gemini-3.5-flash-lite",
-    "gemini-3.8-flash",
     "gemini-2.5-flash",
+    "gemini-3.8-flash",
+    "gemini-3.5-flash-lite",
     "gemini-2.5-flash-lite",
     "gemini-2.0-flash",
 ]
 
 MAX_HISTORY = 48
+MAX_CTX_MSGS = 10
+MAX_CTX_CHARS = 9000
 MAX_TOOL_OUT_CHARS = 3800
 MAX_FILE_READ_CHARS = 14000
 MAX_SEARCH_HITS = 100
@@ -288,11 +290,11 @@ SKIP_DIRS = {".git", "node_modules", "__pycache__", ".gradle", "build", ".venv",
 CONTEXT_FILES = ("AGENTS.md", "CLAUDE.md", ".opencode.md")
 
 SYSTEM_PROMPT = (
-    "You are OpenCode Root Agent ULTRA — a senior autonomous coding & Android system engineer running directly on the user's device.\n"
+    "You are OpenCode Root Agent ULTRA — a real autonomous coding & Android system engineer running directly on the user's device.\n"
     "You have ZERO browser tools and must NEVER invoke tbrowser or port 8765.\n"
     "Available tools:\n"
-    "- run_shell: Normal non-root shell commands (files, git, python, pkg, diagnostics).\n"
-    "- run_root: Rooted command via su -c (user ALWAYS approves [y/N/q] individually before EVERY execution!).\n"
+    "- run_shell: Normal non-root shell commands (files, git, python, pkg, curl, java, APKEditor, diagnostics).\n"
+    "- run_root: Rooted command via su -c (use when root permissions are actually needed).\n"
     "- read_file: Read text file with line numbers (supports start_line, end_line).\n"
     "- write_file: Create or overwrite file (automatic checkpoint saved for undo_last_edit).\n"
     "- edit_file: Surgical exact-match replacement with colored unified diff (auto checkpoint saved).\n"
@@ -301,9 +303,12 @@ SYSTEM_PROMPT = (
     "- glob_files: Find files by wildcard glob pattern (e.g. '**/*.kt', '*.py').\n"
     "- fetch_url: Lightweight HTTP GET/HEAD reader for docs/APIs (port 8765 blocked).\n"
     "- undo_last_edit: Restore the most recent file write/edit checkpoint.\n"
-    "Workflow: Map with glob/list/search -> Read targeted lines -> Think clearly -> Edit surgically -> Verify -> Report concisely.\n"
-    "Safety: Never hide su/sudo/doas inside run_shell; always use run_root so the user sees it in red and approves y/n.\n"
-    "Never loop on identical failing tool calls; adapt immediately. Ground every claim strictly in tool output."
+    "CRITICAL RULES:\n"
+    "1. When the user pastes shell commands or asks you to run/install/download/merge/fix/check/create anything, ALWAYS invoke the real tool immediately — NEVER just describe doing it!\n"
+    "2. NEVER fabricate command outputs, file sizes, exit codes, or '[Actions this turn: ...]' text. If you did not receive a tool response with EXIT_CODE, the command did NOT run.\n"
+    "3. Prefer run_shell for Termux user-space tasks (pkg install, java, curl, Download folder) and run_root for /data/data, /system, pm install, or root-only ops.\n"
+    "4. Never hide su/sudo/doas inside run_shell; call run_root directly.\n"
+    "5. Verify results from actual tool output and report concisely in plain text."
 )
 
 TOOLS = [
@@ -826,14 +831,80 @@ def _short_net_err(exc):
         return "TLS/SSL glitch"
     return s[:90] or type(exc).__name__
 
-def call_llm(api_base, api_key, model, messages, provider):
+FAKE_RECEIPT_RE = re.compile(
+    r"(?:\\n|\s)*\[(?:Actions|Commands)\s+this\s+turn:[^\]]*\]",
+    re.IGNORECASE,
+)
+
+SHELL_CMD_HINT_RE = re.compile(
+    r"(?:^|[\s\"'])(?:pkg\s+(?:update|upgrade|install|remove)|apt\s+(?:update|install)|curl\s+-|wget\s+|java\s+-jar|python3?\s+|git\s+|cd\s+/|ls\s+-|cp\s+|mv\s+|rm\s+-|mkdir\s+-|chmod\s+|chown\s+|pm\s+install|am\s+start|su\s+-c|grep\s+-|cat\s+|find\s+|tar\s+|unzip\s+|zip\s+)|&&|\|\s*(?:grep|awk|sed|head|tail|cut)\b",
+    re.IGNORECASE,
+)
+
+ACTION_VERB_RE = re.compile(
+    r"\b(?:run|exec(?:ute)?|install|download|merge|patch|build|compile|fix|create|write|edit|delete|remove|check|inspect|list|search|find|start|stop|restart|copy|move|unzip|extract|chala|chalao|kar|karo|banao|bata|dekh|check\s*kar|install\s*kar|download\s*kar|merge\s*kar|fix\s*kar|start\s*kar)\b",
+    re.IGNORECASE,
+)
+
+FAKE_EXEC_CLAIM_RE = re.compile(
+    r"(?:\b(?:live\s+execute|execute\s+kar\s+diya|chala\s+diya|run\s+kar\s+diya|merge\s+kar\s+diya|install\s+kar\s+diya|download\s+kar\s+diya|successfully\s+executed|i\s+have\s+(?:run|executed|installed|merged|downloaded|created|updated)|rc=0|exit(?:\s+code)?\s+0|live\s+output|file\s+merged\s*&\s*ready|taiyar\s+kar\s+diya|ban\s+gayi\s+hai)\b)",
+    re.IGNORECASE,
+)
+
+def strip_fake_receipts(text):
+    if not text:
+        return "", False
+    cleaned, n = FAKE_RECEIPT_RE.subn("", text)
+    return cleaned.strip(), (n > 0)
+
+def is_actionable_prompt(prompt):
+    if not prompt:
+        return False
+    if SHELL_CMD_HINT_RE.search(prompt):
+        return True
+    if ACTION_VERB_RE.search(prompt) and not prompt.strip().endswith("?"):
+        return True
+    return False
+
+def looks_like_fake_exec(text, had_fake_receipt=False):
+    if had_fake_receipt:
+        return True
+    if not text:
+        return False
+    return bool(FAKE_EXEC_CLAIM_RE.search(text))
+
+def build_context_messages(prior_msgs):
+    # Strip poisoned [Actions this turn: ...] receipts & enforce token-budgeted window
+    kept = []
+    total_chars = 0
+    for m in reversed(prior_msgs[-MAX_CTX_MSGS:]):
+        r = m.get("role")
+        raw_txt = str(m.get("content", "")).strip()
+        if r not in ("user", "assistant") or not raw_txt:
+            continue
+        if r == "assistant":
+            raw_txt, _ = strip_fake_receipts(raw_txt)
+            if len(raw_txt) > 1200:
+                raw_txt = raw_txt[:1200] + "\n...[trimmed for context]"
+        elif len(raw_txt) > 1800:
+            raw_txt = raw_txt[:1800] + "\n...[trimmed]"
+        if not raw_txt:
+            continue
+        if kept and total_chars + len(raw_txt) > MAX_CTX_CHARS:
+            break
+        kept.append({"role": r, "content": raw_txt})
+        total_chars += len(raw_txt)
+    kept.reverse()
+    return kept
+
+def call_llm(api_base, api_key, model, messages, provider, tool_choice="auto"):
     label = "Gemini" if provider == "gemini" else "Groq"
     url = api_base.rstrip("/") + "/chat/completions"
     payload = {
         "model": model,
         "messages": messages,
         "tools": TOOLS,
-        "tool_choice": "auto",
+        "tool_choice": tool_choice,
         "temperature": 0.2,
     }
     body_bytes = json.dumps(payload).encode("utf-8")
@@ -846,7 +917,7 @@ def call_llm(api_base, api_key, model, messages, provider):
                 "Authorization": f"Bearer {api_key}",
                 "Content-Type": "application/json",
                 "Connection": "close",
-                "User-Agent": "opencode-root-agent/8.1",
+                "User-Agent": "opencode-root-agent/8.2",
             },
             method="POST",
         )
@@ -859,6 +930,8 @@ def call_llm(api_base, api_key, model, messages, provider):
                 err_body = e.read().decode("utf-8", errors="replace")[:450]
             except Exception:
                 pass
+            if e.code == 400 and tool_choice != "auto" and ("tool_choice" in err_body.lower() or "required" in err_body.lower()):
+                return call_llm(api_base, api_key, model, messages, provider, tool_choice="auto")
             if e.code == 429 and attempt < 3:
                 wait_s = parse_retry_wait(err_body, e.headers)
                 print(white(f"  [i] {label} 429 rate limit — waiting {wait_s:.1f}s & retrying ({attempt + 1}/3)..."), flush=True)
@@ -886,14 +959,12 @@ CURL_METER_LINE_RE = re.compile(
 def clean_shell_output(raw, limit=MAX_TOOL_OUT_CHARS):
     if not raw:
         return "(no output)"
-    # Collapse carriage-return updates per line (keep final frame)
     lines = []
     for ln in raw.splitlines():
         if "\r" in ln:
             parts = [p for p in ln.split("\r") if p.strip()]
             ln = parts[-1] if parts else ""
         lines.append(ln)
-    # Strip verbose curl progress meter spam so final output (e.g. 'Success') stays visible
     kept = []
     meter_count = 0
     for ln in lines:
@@ -903,23 +974,19 @@ def clean_shell_output(raw, limit=MAX_TOOL_OUT_CHARS):
         kept.append(ln)
     if meter_count > 0 and kept:
         cleaned = "\n".join(kept).strip()
-        if cleaned:
-            raw = f"[curl progress omitted]\n{cleaned}"
-        else:
-            raw = "\n".join(lines[-3:]).strip()
+        raw = f"[curl progress omitted]\n{cleaned}" if cleaned else "\n".join(lines[-3:]).strip()
     else:
         raw = "\n".join(lines).strip()
     if not raw:
         return "(no output)"
     if len(raw) <= limit:
         return raw
-    # Preserve BOTH head and tail so final status ('Success' / error) is never chopped off!
     head_n = int(limit * 0.35)
     tail_n = limit - head_n
     omitted = len(raw) - limit
     return f"{raw[:head_n]}\n... [omitted {omitted} chars in middle] ...\n{raw[-tail_n:]}"
 
-def exec_shell_cmd(command, cwd, as_root=False):
+def exec_shell_cmd(command, cwd, as_root=False, stream=False):
     t0 = time.time()
     shell_bin = shutil.which("bash") or "/bin/sh"
     if as_root:
@@ -933,20 +1000,62 @@ def exec_shell_cmd(command, cwd, as_root=False):
     else:
         argv = [shell_bin, "-c", command]
     try:
+        if stream:
+            proc = subprocess.Popen(
+                argv,
+                cwd=cwd,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                bufsize=1,
+                shell=False,
+            )
+            collected = []
+            printed = 0
+            meter_skipped = 0
+            try:
+                assert proc.stdout is not None
+                for raw_ln in proc.stdout:
+                    collected.append(raw_ln)
+                    ln = raw_ln.rstrip("\n")
+                    if "\r" in ln:
+                        parts = [p for p in ln.split("\r") if p.strip()]
+                        ln = parts[-1] if parts else ""
+                    if not ln.strip():
+                        continue
+                    if CURL_METER_LINE_RE.match(ln):
+                        meter_skipped += 1
+                        continue
+                    if printed < 80:
+                        print(white(f"   {ln}"), flush=True)
+                        printed += 1
+                    if time.time() - t0 > 300:
+                        proc.kill()
+                        return 124, clean_shell_output("".join(collected)) + "\nCommand timed out after 300s", int((time.time() - t0) * 1000)
+                rc = proc.wait(timeout=30)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                return 124, clean_shell_output("".join(collected)) + "\nCommand timed out after 300s", int((time.time() - t0) * 1000)
+            if meter_skipped > 0:
+                print(dim(f"   [curl progress omitted: {meter_skipped} lines]"), flush=True)
+            if printed >= 80:
+                print(dim("   ... [additional live output captured for AI]"), flush=True)
+            ms = int((time.time() - t0) * 1000)
+            return rc, clean_shell_output("".join(collected)), ms
+
         proc = subprocess.run(
             argv,
             cwd=cwd,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             text=True,
-            timeout=120,
+            timeout=300,
             shell=False,
         )
         ms = int((time.time() - t0) * 1000)
-        out = proc.stdout or ""
-        return proc.returncode, clean_shell_output(out), ms
+        return proc.returncode, clean_shell_output(proc.stdout or ""), ms
     except subprocess.TimeoutExpired:
-        return 124, "Command timed out after 120s", int((time.time() - t0) * 1000)
+        return 124, "Command timed out after 300s", int((time.time() - t0) * 1000)
     except Exception as e:
         return 1, f"Execution error: {e}", int((time.time() - t0) * 1000)
 
@@ -1215,14 +1324,11 @@ def run_turn(st, prompt):
         sys_content += "\n\nEarlier session memory summary:\n" + summary
 
     active_msgs = [{"role": "system", "content": sys_content}]
-    for m in prior_msgs:
-        r = m.get("role")
-        txt = str(m.get("content", "")).strip()
-        if r in ("user", "assistant") and txt:
-            active_msgs.append({"role": r, "content": txt})
+    active_msgs.extend(build_context_messages(prior_msgs))
     active_msgs.append({"role": "user", "content": prompt})
 
     executed_digest = []
+    real_exec_counts = {"shell": 0, "root": 0, "file": 0, "other": 0}
     missing_keys = set()
     overloaded_keys = set()
     alt_switched = False
@@ -1232,6 +1338,8 @@ def run_turn(st, prompt):
     dup_count = 0
     final_answer = ""
     aborted = False
+    fake_retries = 0
+    next_tool_choice = "auto"
 
     def next_alt_model(is_overload=False):
         prio = GEMINI_FALLBACK_PRIORITY if st.provider == "gemini" else GROQ_FALLBACK_PRIORITY
@@ -1255,7 +1363,8 @@ def run_turn(st, prompt):
         resp = None
         for _fb_try in range(8):
             try:
-                resp = call_llm(st.api_base, st.api_key, st.model, active_msgs, st.provider)
+                resp = call_llm(st.api_base, st.api_key, st.model, active_msgs, st.provider, tool_choice=next_tool_choice)
+                next_tool_choice = "auto"
                 break
             except Exception as e:
                 err_s = str(e)
@@ -1289,9 +1398,9 @@ def run_turn(st, prompt):
                     continue
                 print(red_bold(f"[!] {err_s}"), file=sys.stderr)
                 if executed_digest:
-                    partial = f"Stopped early ({err_s[:160]}).\n[Actions this turn: " + " ; ".join(executed_digest) + "]"
+                    partial = f"Stopped early ({err_s[:160]})."
                     st.data["messages"].append({"role": "user", "content": prompt, "ts": now_iso()})
-                    st.data["messages"].append({"role": "assistant", "content": partial, "ts": now_iso()})
+                    st.data["messages"].append({"role": "assistant", "content": partial, "actions": executed_digest, "ts": now_iso()})
                     save_history(st.hist_path, st.data)
                 append_log(st.log_path, "USER", prompt)
                 append_log(st.log_path, "ERROR", err_s)
@@ -1320,7 +1429,35 @@ def run_turn(st, prompt):
         if combined_think:
             print_ai_thinking(combined_think)
 
+        clean_content, had_fake_receipt = strip_fake_receipts(clean_content)
         if not tool_calls:
+            real_total = sum(real_exec_counts.values())
+            should_enforce = (
+                real_total == 0
+                and fake_retries < 2
+                and (had_fake_receipt or looks_like_fake_exec(clean_content, had_fake_receipt) or is_actionable_prompt(prompt))
+            )
+            if should_enforce:
+                fake_retries += 1
+                why_tag = "fake execution claim detected" if (had_fake_receipt or looks_like_fake_exec(clean_content, had_fake_receipt)) else "no tool executed for actionable request"
+                print(yellow(f"  [!] Guard intercepted text-only reply ({why_tag}) — forcing REAL tool call ({fake_retries}/2)..."), flush=True)
+                # Auto-upgrade off '-lite' model on 2nd refusal for much stronger tool calling
+                if fake_retries == 2 and "lite" in st.model.lower():
+                    alt_strong = next_alt_model(is_overload=True)
+                    if alt_strong and "lite" not in alt_strong.lower():
+                        print(yellow(f"  [i] Upgrading '{st.model}' -> '{alt_strong}' for reliable tool calling."), flush=True)
+                        st.model = alt_strong
+                active_msgs.append({"role": "assistant", "content": clean_content or "(no tool called)"})
+                active_msgs.append({
+                    "role": "system",
+                    "content": (
+                        "CRITICAL ERROR: You made ZERO tool calls! Nothing was executed on the phone. "
+                        "Do NOT fabricate output, file sizes, or '[Actions this turn: ...]'. "
+                        "Invoke run_shell (or run_root if root is required) RIGHT NOW to actually execute the user's request."
+                    ),
+                })
+                next_tool_choice = "required"
+                continue
             final_answer = clean_content or "(done)"
             break
 
@@ -1421,10 +1558,10 @@ def run_turn(st, prompt):
                             executed_digest.append(f"ROOT_DECLINED `{cmd_str[:80]}`")
                             active_msgs.append({"role": "tool", "tool_call_id": tc_id, "content": "User declined to run this root command."})
                             continue
-                    rc, out, ms = exec_shell_cmd(cmd_str, st.cwd, as_root=(not escalated))
-                    print(red(f"└─ exit {rc} ({ms}ms):"))
-                    for line in clean_shell_output(out, 1600).splitlines():
-                        print(white(f"   {line}"))
+                    print(red(f"│  [streaming live]"))
+                    rc, out, ms = exec_shell_cmd(cmd_str, st.cwd, as_root=(not escalated), stream=True)
+                    print(red(f"└─ exit {rc} ({ms}ms)"))
+                    real_exec_counts["root"] += 1
                     executed_digest.append(f"ROOT `{cmd_str[:80]}` (rc={rc})")
                     active_msgs.append({"role": "tool", "tool_call_id": tc_id, "content": f"EXIT_CODE={rc}\nOUTPUT:\n{out}"})
                 else:
@@ -1446,10 +1583,10 @@ def run_turn(st, prompt):
                             executed_digest.append(f"SKIPPED `{cmd_str[:80]}`")
                             active_msgs.append({"role": "tool", "tool_call_id": tc_id, "content": "User declined this command."})
                             continue
-                    rc, out, ms = exec_shell_cmd(cmd_str, st.cwd, as_root=False)
-                    print(green(f"└─ exit {rc} ({ms}ms):"))
-                    for line in clean_shell_output(out, 1600).splitlines():
-                        print(white(f"   {line}"))
+                    print(green(f"│  [streaming live]"))
+                    rc, out, ms = exec_shell_cmd(cmd_str, st.cwd, as_root=False, stream=True)
+                    print(green(f"└─ exit {rc} ({ms}ms)"))
+                    real_exec_counts["shell"] += 1
                     executed_digest.append(f"SHELL `{cmd_str[:80]}` (rc={rc})")
                     active_msgs.append({"role": "tool", "tool_call_id": tc_id, "content": f"EXIT_CODE={rc}\nOUTPUT:\n{out}"})
 
@@ -1458,6 +1595,7 @@ def run_turn(st, prompt):
                 print(dim(f"┌─ [Step {step}/{st.max_steps}] ") + cyan("READ") + dim(f" {target}"))
                 ok, res, meta = tool_read_file(st.cwd, args)
                 print((green("└─ ✓ ") + dim(meta)) if ok else (red("└─ ✗ ") + red(res)))
+                real_exec_counts["other"] += 1
                 executed_digest.append(f"READ `{target}`")
                 active_msgs.append({"role": "tool", "tool_call_id": tc_id, "content": res})
 
@@ -1466,6 +1604,7 @@ def run_turn(st, prompt):
                 print(dim(f"┌─ [Step {step}/{st.max_steps}] ") + cyan("LIST") + dim(f" {target}"))
                 ok, res, meta = tool_list_dir(st.cwd, args)
                 print((green("└─ ✓ ") + dim(meta)) if ok else (red("└─ ✗ ") + red(res)))
+                real_exec_counts["other"] += 1
                 executed_digest.append(f"LIST `{target}`")
                 active_msgs.append({"role": "tool", "tool_call_id": tc_id, "content": res})
 
@@ -1475,6 +1614,7 @@ def run_turn(st, prompt):
                 print(dim(f"┌─ [Step {step}/{st.max_steps}] ") + cyan("SEARCH") + dim(f" /{pat}/ in {target}"))
                 ok, res, meta = tool_search_files(st.cwd, args)
                 print((green("└─ ✓ ") + dim(meta)) if ok else (red("└─ ✗ ") + red(res)))
+                real_exec_counts["other"] += 1
                 executed_digest.append(f"SEARCH `{pat}`")
                 active_msgs.append({"role": "tool", "tool_call_id": tc_id, "content": res})
 
@@ -1484,6 +1624,7 @@ def run_turn(st, prompt):
                 print(dim(f"┌─ [Step {step}/{st.max_steps}] ") + cyan("GLOB") + dim(f" {pat} in {target}"))
                 ok, res, meta = tool_glob_files(st.cwd, args)
                 print((green("└─ ✓ ") + dim(meta)) if ok else (red("└─ ✗ ") + red(res)))
+                real_exec_counts["other"] += 1
                 executed_digest.append(f"GLOB `{pat}`")
                 active_msgs.append({"role": "tool", "tool_call_id": tc_id, "content": res})
 
@@ -1492,6 +1633,7 @@ def run_turn(st, prompt):
                 print(dim(f"┌─ [Step {step}/{st.max_steps}] ") + cyan("FETCH") + dim(f" {url}"))
                 ok, res, meta = tool_fetch_url(args, st.blocked_port)
                 print((green("└─ ✓ ") + dim(meta)) if ok else (red("└─ ✗ ") + red(res)))
+                real_exec_counts["other"] += 1
                 executed_digest.append(f"FETCH `{url[:80]}`")
                 active_msgs.append({"role": "tool", "tool_call_id": tc_id, "content": res})
 
@@ -1503,6 +1645,7 @@ def run_turn(st, prompt):
                     continue
                 ok, msg_u = pop_and_restore_backup(st.tmp_dir, st.session)
                 print((green("└─ ✓ ") + white(msg_u)) if ok else (red("└─ ✗ ") + red(msg_u)))
+                real_exec_counts["other"] += 1
                 executed_digest.append(f"UNDO ({'ok' if ok else 'miss'})")
                 active_msgs.append({"role": "tool", "tool_call_id": tc_id, "content": msg_u})
 
@@ -1533,6 +1676,7 @@ def run_turn(st, prompt):
                 if fn_name == "write_file":
                     ok, res, meta = tool_write_file(st.cwd, args, st.tmp_dir, st.session)
                     print((green("└─ ✓ ") + dim(meta)) if ok else (red("└─ ✗ ") + red(res)))
+                    real_exec_counts["file"] += 1
                     executed_digest.append(f"WRITE `{target}`")
                     active_msgs.append({"role": "tool", "tool_call_id": tc_id, "content": res})
                 else:
@@ -1542,6 +1686,7 @@ def run_turn(st, prompt):
                         print(green(f"└─ ✓ {res}"))
                     else:
                         print(red(f"└─ ✗ {res}"))
+                    real_exec_counts["file"] += 1
                     executed_digest.append(f"EDIT `{target}`")
                     active_msgs.append({"role": "tool", "tool_call_id": tc_id, "content": res})
 
@@ -1556,20 +1701,30 @@ def run_turn(st, prompt):
     elif aborted:
         print_ai_output("Stopped by user. Progress saved in /tmp memory.")
 
+    real_total = sum(real_exec_counts.values())
+    if real_total > 0:
+        parts_v = []
+        if real_exec_counts["shell"]: parts_v.append(f"{real_exec_counts['shell']} shell")
+        if real_exec_counts["root"]: parts_v.append(f"{real_exec_counts['root']} root")
+        if real_exec_counts["file"]: parts_v.append(f"{real_exec_counts['file']} file")
+        if real_exec_counts["other"]: parts_v.append(f"{real_exec_counts['other']} inspect/net")
+        ver_str = green(f"Verified: {real_total} real ({', '.join(parts_v)})")
+    else:
+        ver_str = yellow("Verified: 0 real tools (text-only reply — NO command ran)")
+
     tok_part = f" • {turn_tokens:,} tokens" if turn_tokens > 0 else ""
     print(dim(f"  ✓ {elapsed:.1f}s • {steps_used} step(s){tok_part} • {st.provider}/{st.model}"))
+    print(f"  {ver_str}")
 
-    persisted_assistant = final_answer or "Stopped by user."
-    if executed_digest:
-        persisted_assistant += "\n[Actions this turn: " + " ; ".join(executed_digest) + "]"
-
+    # Store actions in a SEPARATE JSON field so the LLM never mimics fake '[Actions this turn: ...]' receipts!
+    clean_persisted, _ = strip_fake_receipts(final_answer or "Stopped by user.")
     st.data["messages"].append({"role": "user", "content": prompt, "ts": now_iso()})
-    st.data["messages"].append({"role": "assistant", "content": persisted_assistant, "ts": now_iso()})
+    st.data["messages"].append({"role": "assistant", "content": clean_persisted, "actions": executed_digest, "ts": now_iso()})
     save_history(st.hist_path, st.data)
     append_log(st.log_path, "USER", prompt)
     for item in executed_digest:
         append_log(st.log_path, "TOOL", item)
-    append_log(st.log_path, "AGENT", final_answer or "Stopped by user.")
+    append_log(st.log_path, "AGENT", clean_persisted)
     return 0
 
 def run_repl(st):

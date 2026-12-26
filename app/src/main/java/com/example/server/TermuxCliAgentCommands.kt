@@ -404,6 +404,9 @@ for m in msgs[-lim:]:
     ts = m.get("ts", "")
     txt = str(m.get("content", "")).strip()
     print(f"[{ts}] {role}: {txt}")
+    acts = m.get("actions") or []
+    if acts:
+        print("  [Verified actions]: " + " ; ".join(str(a) for a in acts))
     print("-" * 50)
 TBRHIST
                     else
@@ -855,9 +858,9 @@ MODEL_FALLBACK_PRIORITY = [
 ]
 GEMINI_FALLBACK_PRIORITY = [
     "gemini-4-hydrogen",
-    "gemini-3.5-flash-lite",
-    "gemini-3.8-flash",
     "gemini-2.5-flash",
+    "gemini-3.8-flash",
+    "gemini-3.5-flash-lite",
     "gemini-2.5-flash-lite",
     "gemini-2.0-flash",
 ]
@@ -920,14 +923,23 @@ def pick_fallback_model(models, failed_model, provider="groq"):
             return pref
     return chat[0]
 
-def call_llm(api_base, api_key, model, messages, provider="groq"):
+FAKE_RECEIPT_RE = re.compile(r"(?:\\n|\s)*\[(?:Actions|Commands)\s+this\s+turn:[^\]]*\]", re.IGNORECASE)
+FAKE_EXEC_RE = re.compile(r"(?:\b(?:live\s+execute|execute\s+kar\s+diya|chala\s+diya|run\s+kar\s+diya|successfully\s+executed|rc=0|exit(?:\s+code)?\s+0)\b)", re.IGNORECASE)
+
+def strip_fake_receipts(text):
+    if not text:
+        return "", False
+    cleaned, n = FAKE_RECEIPT_RE.subn("", text)
+    return cleaned.strip(), (n > 0)
+
+def call_llm(api_base, api_key, model, messages, provider="groq", tool_choice="auto"):
     label = "Gemini" if provider == "gemini" else "Groq"
     url = api_base.rstrip("/") + "/chat/completions"
     payload = {
         "model": model,
         "messages": messages,
         "tools": TOOLS,
-        "tool_choice": "auto",
+        "tool_choice": tool_choice,
         "temperature": 0.2,
     }
     body_bytes = json.dumps(payload).encode("utf-8")
@@ -941,7 +953,7 @@ def call_llm(api_base, api_key, model, messages, provider="groq"):
                 "Authorization": f"Bearer {api_key}",
                 "Content-Type": "application/json",
                 "Connection": "close",
-                "User-Agent": "tbrowser-agent/8.1",
+                "User-Agent": "tbrowser-agent/8.2",
             },
             method="POST",
         )
@@ -954,6 +966,8 @@ def call_llm(api_base, api_key, model, messages, provider="groq"):
                 err_body = e.read().decode("utf-8", errors="replace")[:450]
             except Exception:
                 pass
+            if e.code == 400 and tool_choice != "auto" and ("tool_choice" in err_body.lower() or "required" in err_body.lower()):
+                return call_llm(api_base, api_key, model, messages, provider=provider, tool_choice="auto")
             if e.code == 429 and attempt < 3:
                 wait_s = parse_retry_wait(err_body, e.headers)
                 print(f"  [i] {label} 429 rate limit — waiting {wait_s:.1f}s & retrying ({attempt + 1}/3)...", flush=True)
@@ -1036,11 +1050,27 @@ def main():
         sys_content += "\n\nEarlier session memory summary:\n" + summary
 
     active_msgs = [{"role": "system", "content": sys_content}]
-    for m in prior_msgs:
+    kept_ctx = []
+    ctx_chars = 0
+    for m in reversed(prior_msgs[-10:]):
         r = m.get("role")
-        c = str(m.get("content", "")).strip()
-        if r in ("user", "assistant") and c:
-            active_msgs.append({"role": r, "content": c})
+        txt = str(m.get("content", "")).strip()
+        if r not in ("user", "assistant") or not txt:
+            continue
+        if r == "assistant":
+            txt, _ = strip_fake_receipts(txt)
+            if len(txt) > 1200:
+                txt = txt[:1200] + "\n...[trimmed]"
+        elif len(txt) > 1800:
+            txt = txt[:1800] + "\n...[trimmed]"
+        if not txt:
+            continue
+        if kept_ctx and ctx_chars + len(txt) > 9000:
+            break
+        kept_ctx.append({"role": r, "content": txt})
+        ctx_chars += len(txt)
+    kept_ctx.reverse()
+    active_msgs.extend(kept_ctx)
     active_msgs.append({"role": "user", "content": prompt})
 
     print(f"🤖 [tbrowser-agent] provider={provider} | model={model} | session={session} | memory={len(prior_msgs)} msgs | tools={len(known_subs) or 'all'}")
@@ -1052,6 +1082,9 @@ def main():
     alt_base = os.environ.get("TB_AG_ALT_BASE", "").strip()
     alt_switched = False
     executed_digest = []
+    real_ran_count = 0
+    fake_retries = 0
+    next_tool_choice = "auto"
     failed_models = set()
     final_answer = ""
     aborted = False
@@ -1076,7 +1109,8 @@ def main():
         resp = None
         for _fb_try in range(8):
             try:
-                resp = call_llm(api_base, api_key, model, active_msgs, provider=provider)
+                resp = call_llm(api_base, api_key, model, active_msgs, provider=provider, tool_choice=next_tool_choice)
+                next_tool_choice = "auto"
                 break
             except Exception as e:
                 err_s = str(e)
@@ -1128,8 +1162,16 @@ def main():
         tool_calls = msg.get("tool_calls") or []
         content = msg.get("content") or ""
 
+        content_clean, had_fake_rcpt = strip_fake_receipts(content.strip())
         if not tool_calls:
-            final_answer = content.strip() or "(done)"
+            if real_ran_count == 0 and fake_retries < 2 and (had_fake_rcpt or FAKE_EXEC_RE.search(content_clean or "")):
+                fake_retries += 1
+                print(f"  [!] Guard intercepted fake execution reply — forcing REAL tool call ({fake_retries}/2)...", flush=True)
+                active_msgs.append({"role": "assistant", "content": content_clean or "(no tool called)"})
+                active_msgs.append({"role": "system", "content": "CRITICAL ERROR: You made ZERO tool calls. Do NOT fabricate output or '[Commands this turn: ...]'. Call run_tbrowser RIGHT NOW."})
+                next_tool_choice = "required"
+                continue
+            final_answer = content_clean or "(done)"
             break
 
         # Append assistant tool-call turn for active Groq conversation
@@ -1222,6 +1264,7 @@ def main():
                     continue
 
             rc, out = exec_tbrowser(tb_bin, tokens)
+            real_ran_count += 1
             preview = out if len(out) <= 1200 else out[:1200] + "\n... [output truncated for display]"
             print(f"  ↳ Exit {rc}:\n{preview}")
             executed_digest.append(f"RAN `{norm_cmd}` (rc={rc}): {out.replace(chr(10), ' ')[:220]}")
@@ -1242,20 +1285,17 @@ def main():
     elif aborted:
         print("Agent stopped by user. Progress saved in tmp history.")
     print(f"────────────────────────────────────────────────────────────")
-    print(f"✓ {elapsed:.1f}s | {steps_used} step(s){tok_part} | {provider}/{model}")
+    print(f"✓ {elapsed:.1f}s | {steps_used} step(s){tok_part} | Verified: {real_ran_count} real tool(s) | {provider}/{model}")
     print("============================================================")
 
-    persisted_assistant = final_answer or "Stopped by user."
-    if executed_digest:
-        persisted_assistant += "\n[Commands this turn: " + " ; ".join(executed_digest) + "]"
-
+    clean_persisted, _ = strip_fake_receipts(final_answer or "Stopped by user.")
     data["messages"].append({"role": "user", "content": prompt, "ts": now_iso()})
-    data["messages"].append({"role": "assistant", "content": persisted_assistant, "ts": now_iso()})
+    data["messages"].append({"role": "assistant", "content": clean_persisted, "commands": executed_digest, "ts": now_iso()})
     save_history(hist_path, data)
     append_log(log_path, "USER", prompt)
     for item in executed_digest:
         append_log(log_path, "TOOL", item)
-    append_log(log_path, "AGENT", final_answer or "Stopped by user.")
+    append_log(log_path, "AGENT", clean_persisted)
 
 if __name__ == "__main__":
     main()
