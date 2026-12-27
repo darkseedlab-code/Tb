@@ -1200,7 +1200,8 @@ def main():
                 fake_retries += 1
                 print(f"  [!] Guard intercepted fake execution reply — forcing REAL tool call ({fake_retries}/2)...", flush=True)
                 active_msgs.append({"role": "assistant", "content": content_clean or "(no tool called)"})
-                active_msgs.append({"role": "system", "content": "CRITICAL ERROR: You made ZERO tool calls. Do NOT fabricate output or '[Commands this turn: ...]'. Call run_tbrowser RIGHT NOW."})
+                # MUST use role="user" (NOT "system"): Gemini rejects requests ending with a model turn!
+                active_msgs.append({"role": "user", "content": "CRITICAL ERROR: You made ZERO tool calls. Do NOT fabricate output or '[Commands this turn: ...]'. Call run_tbrowser RIGHT NOW."})
                 next_tool_choice = "required"
                 continue
             final_answer = content_clean or "(done)"

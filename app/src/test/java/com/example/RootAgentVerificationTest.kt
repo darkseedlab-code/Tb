@@ -689,7 +689,7 @@ sys.exit(p.returncode or 0)
                 "Expected request #2 to enforce tool_choice=required:\n${capturedBodies[1]}",
                 capturedBodies[1].contains("\"tool_choice\": \"required\"") || capturedBodies[1].contains("\"tool_choice\":\"required\""),
             )
-            assertTrue("Expected corrective CRITICAL ERROR system msg in request #2", capturedBodies[1].contains("CRITICAL ERROR: You made ZERO tool calls!"))
+            assertTrue("Expected corrective CRITICAL ERROR user msg in request #2 (Gemini rejects trailing model turn)", capturedBodies[1].contains("\"role\": \"user\", \"content\": \"CRITICAL ERROR: You made ZERO tool calls!") || capturedBodies[1].contains("\"role\":\"user\",\"content\":\"CRITICAL ERROR: You made ZERO tool calls!"))
 
             // 4. Real command must actually execute with live streaming & verified footer
             assertTrue("Expected [streaming live] indicator:\n$out", out.contains("[streaming live]"))
@@ -875,6 +875,70 @@ sys.exit(p.returncode or 0)
             assertEquals("Capped run failed:\n$out2", 0, p2.waitFor())
             assertTrue("Expected explicit --steps 2 label:\n$out2", out2.contains("[Step 2/2]"))
             assertTrue("Expected explicit --steps 2 stop message:\n$out2", out2.contains("Reached max steps (2)"))
+        } finally {
+            llmServer.stop(0)
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun informationalQuestionsAnswerDirectlyWithoutForcingTools() {
+        val dir = Files.createTempDirectory("tb_ra_info_").toFile()
+        val workspace = File(dir, "work").apply { mkdirs() }
+        val tmpDir = File(dir, "tmp").apply { mkdirs() }
+        val reqCount = AtomicInteger(0)
+
+        val llmServer = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        val llmPort = llmServer.address.port
+        llmServer.createContext("/v1beta/openai/chat/completions") { ex ->
+            val body = ex.requestBody.bufferedReader(StandardCharsets.UTF_8).readText()
+            reqCount.incrementAndGet()
+            // Simulate Gemini's strict rule: reject if non-system messages end with assistant!
+            val respJson = if (body.contains("\"role\": \"system\", \"content\": \"CRITICAL ERROR")) {
+                val err = """[{"error":{"code":400,"message":"Requests ending with a model turn are not supported.","status":"INVALID_ARGUMENT"}}]""".toByteArray()
+                ex.sendResponseHeaders(400, err.size.toLong())
+                ex.responseBody.use { it.write(err) }
+                return@createContext
+            } else {
+                """{"choices":[{"message":{"role":"assistant","content":"Root se aap AdAway, backups, modules aur system tweaks kar sakte ho."}}]}"""
+            }
+            val bytes = respJson.toByteArray(StandardCharsets.UTF_8)
+            ex.responseHeaders.add("Content-Type", "application/json")
+            ex.sendResponseHeaders(200, bytes.size.toLong())
+            ex.responseBody.use { it.write(bytes) }
+        }
+        llmServer.start()
+
+        try {
+            val scriptFile = writeScript(dir)
+            val envMap = mapOf(
+                "GEMINI_API_KEY" to "AQ_test_info_123456",
+                "GEMINI_API_BASE" to "http://127.0.0.1:$llmPort/v1beta/openai",
+                "GEMINI_MODEL" to "gemini-3.5-flash-lite",
+                "TBROWSER_AGENT_TMP" to tmpDir.absolutePath,
+                "TBROWSER_AGENT_CONF" to File(dir, "missing.env").absolutePath,
+            )
+            // Question 1 from user log
+            val p1 = ProcessBuilder(
+                "bash", scriptFile.absolutePath,
+                "-r", "-a", "bhai root se kya kya kar sakte hai, list de", "--gemini", "--yes-all",
+                "--session", "info_s1", "--cwd", workspace.absolutePath,
+            ).redirectErrorStream(true).apply { environment().putAll(envMap) }.start()
+            val out1 = p1.inputStream.bufferedReader(StandardCharsets.UTF_8).readText()
+            assertEquals("Info question 1 failed:\n$out1", 0, p1.waitFor())
+            assertFalse("Guard must NOT intercept informational list question:\n$out1", out1.contains("Guard intercepted"))
+            assertTrue("Expected direct answer:\n$out1", out1.contains("AdAway"))
+
+            // Question 2 from user log (advice/explanation)
+            val p2 = ProcessBuilder(
+                "bash", scriptFile.absolutePath,
+                "-r", "-a", "bhai mujhe apne is phone ki deleted hui photos and videos ko recover karna hai sdcard me, aur mene suna hai ki jab ham koi photo ya videos delete karte hai to bo phone me se delete nahi hoti hai", "--gemini", "--yes-all",
+                "--session", "info_s2", "--cwd", workspace.absolutePath,
+            ).redirectErrorStream(true).apply { environment().putAll(envMap) }.start()
+            val out2 = p2.inputStream.bufferedReader(StandardCharsets.UTF_8).readText()
+            assertEquals("Info question 2 failed:\n$out2", 0, p2.waitFor())
+            assertFalse("Guard must NOT intercept explanation/advice question:\n$out2", out2.contains("Guard intercepted"))
+            assertEquals("Both informational questions should complete in 1 LLM call each", 2, reqCount.get())
         } finally {
             llmServer.stop(0)
             dir.deleteRecursively()

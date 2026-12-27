@@ -846,8 +846,13 @@ SHELL_CMD_HINT_RE = re.compile(
     re.IGNORECASE,
 )
 
+INFO_QUESTION_RE = re.compile(
+    r"\b(?:kya\s+kya|kya\s+hota|kya\s+hai|kya\s+kar\s+sakte|kaise\s+(?:kar|hota|kare|kam)|kyu|kyun|sakte\s+hai[n]?|sakti\s+hai[n]?|sakta\s+hai|mene\s+suna|maine\s+suna|suna\s+hai\s+ki|matlab|explain|difference|what\s+(?:is|are|can)|how\s+(?:to|do|does|can)|why\s+(?:is|are|do|does)|tell\s+me\s+about|list\s+of|examples?\s+of|ideas?\s+for)\b",
+    re.IGNORECASE,
+)
+
 ACTION_VERB_RE = re.compile(
-    r"\b(?:run|exec(?:ute)?|install|download|merge|patch|build|compile|fix|create|write|edit|delete|remove|check|inspect|list|search|find|start|stop|restart|copy|move|unzip|extract|chala|chalao|kar|karo|banao|bata|dekh|check\s*kar|install\s*kar|download\s*kar|merge\s*kar|fix\s*kar|start\s*kar)\b",
+    r"\b(?:run|exec(?:ute)?|install|download|merge|patch|build|compile|fix|create|write|edit|delete|remove|inspect|search|find|start|stop|restart|copy|move|unzip|extract|chala|chalao|banao|check\s*karo?|install\s*karo?|download\s*karo?|merge\s*karo?|fix\s*karo?|start\s*karo?|run\s*karo?|delete\s*karo?|copy\s*karo?|move\s*karo?|clean\s*karo?|scan\s*karo?|backup\s*karo?|kar\s*de|kar\s*do)\b",
     re.IGNORECASE,
 )
 
@@ -865,11 +870,16 @@ def strip_fake_receipts(text):
 def is_actionable_prompt(prompt):
     if not prompt:
         return False
+    # Explicit pasted shell commands always require real tool execution
     if SHELL_CMD_HINT_RE.search(prompt):
         return True
-    if ACTION_VERB_RE.search(prompt) and not prompt.strip().endswith("?"):
-        return True
-    return False
+    p_s = prompt.strip()
+    if p_s.endswith("?"):
+        return False
+    # Informational/advice questions ("kya kya kar sakte hai, list de", "mene suna hai ki...") should answer directly
+    if INFO_QUESTION_RE.search(p_s):
+        return False
+    return bool(ACTION_VERB_RE.search(p_s))
 
 def looks_like_fake_exec(text, had_fake_receipt=False):
     if had_fake_receipt:
@@ -1588,8 +1598,9 @@ def run_turn(st, prompt):
                         print(yellow(f"  [i] Upgrading '{st.model}' -> '{alt_strong}' for reliable tool calling."), flush=True)
                         st.model = alt_strong
                 active_msgs.append({"role": "assistant", "content": clean_content or "(no tool called)"})
+                # MUST use role="user" (NOT "system"): Gemini rejects requests ending with a model turn!
                 active_msgs.append({
-                    "role": "system",
+                    "role": "user",
                     "content": (
                         "CRITICAL ERROR: You made ZERO tool calls! Nothing was executed on the phone. "
                         "Do NOT fabricate output, file sizes, or '[Actions this turn: ...]'. "
