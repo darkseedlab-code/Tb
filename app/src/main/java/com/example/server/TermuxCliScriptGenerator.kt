@@ -6,7 +6,7 @@ package com.example.server
  */
 object TermuxCliScriptGenerator {
 
-    const val CLI_VERSION = "7.0.0"
+    const val CLI_VERSION = "8.5.0"
 
     private val AGENT_META_COMMANDS = setOf("-a", "--agent", "agent", "ask", "-r", "--root-agent", "-ra")
 
@@ -763,7 +763,7 @@ TBCONF
         # ----- PHASE 2: Termux / Local tbrowser CLI Auto-Update -----
         ensure_server
         target_bin="${d}0"
-        if [ ! -w "${d}target_bin" ]; then
+        if [ -d "${d}target_bin" ] || [ ! -w "${d}target_bin" ]; then
             if [ -n "${d}PREFIX" ] && [ -d "${d}PREFIX/bin" ]; then
                 target_bin="${d}PREFIX/bin/tbrowser"
             elif [ -d "/usr/local/bin" ]; then
@@ -773,9 +773,18 @@ TBCONF
         tmp_cli="${d}{TMPDIR:-/tmp}/tbrowser_update_${d}${d}.sh"
         echo "[2/3] Updating tbrowser CLI from ${d}BASE/cli.sh..."
         code=${d}("${d}REAL_CURL" -s -w "%{http_code}" "${d}BASE/cli.sh" -o "${d}tmp_cli")
-        if [ "${d}code" = "200" ] && grep -q "CLI_VERSION=" "${d}tmp_cli"; then
+        if [ "${d}code" = "200" ] && grep -q "CLI_VERSION=" "${d}tmp_cli" && { ! command -v bash >/dev/null 2>&1 || bash -n "${d}tmp_cli" 2>/dev/null; }; then
+            if [ -d "${d}target_bin" ]; then
+                echo "[!] Target '${d}target_bin' is a directory. Remove/rename it and retry."
+                rm -f "${d}tmp_cli"
+                exit 1
+            fi
             chmod +x "${d}tmp_cli"
-            mv "${d}tmp_cli" "${d}target_bin"
+            if ! mv "${d}tmp_cli" "${d}target_bin"; then
+                echo "[!] Failed to install updated CLI to ${d}target_bin."
+                rm -f "${d}tmp_cli"
+                exit 1
+            fi
             new_ver=${d}(sed -n 's/^CLI_VERSION="\([^"]*\)".*/\1/p' "${d}target_bin" | head -n 1)
             echo "[✓] Updated tbrowser CLI -> v${d}{new_ver:-latest} (${d}target_bin)"
 

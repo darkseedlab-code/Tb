@@ -980,7 +980,7 @@ def call_llm(api_base, api_key, model, messages, provider="groq", tool_choice="a
                 "Authorization": f"Bearer {api_key}",
                 "Content-Type": "application/json",
                 "Connection": "close",
-                "User-Agent": "tbrowser-agent/8.4",
+                "User-Agent": "tbrowser-agent/8.5.0",
             },
             method="POST",
         )
@@ -1108,7 +1108,7 @@ def main():
     active_msgs.extend(kept_ctx)
     active_msgs.append({"role": "user", "content": prompt})
 
-    print(f"🤖 [tbrowser-agent v8.4] provider={provider} | model={model} | session={session} | memory={len(prior_msgs)} msgs | tools={len(known_subs) or 'all'}")
+    print(f"🤖 [tbrowser-agent v8.5.0] provider={provider} | model={model} | session={session} | memory={len(prior_msgs)} msgs | tools={len(known_subs) or 'all'}")
     print(f"💾 History: {hist_path}")
 
     alt_provider = os.environ.get("TB_AG_ALT_PROVIDER", "").strip().lower()

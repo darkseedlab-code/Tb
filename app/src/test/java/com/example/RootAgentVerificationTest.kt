@@ -947,7 +947,7 @@ sys.exit(p.returncode or 0)
             ).redirectErrorStream(true).apply { environment().putAll(envMap) }.start()
             val out3 = p3.inputStream.bufferedReader(StandardCharsets.UTF_8).readText()
             assertEquals("Info question 3 failed:\n$out3", 0, p3.waitFor())
-            assertTrue("Expected v8.4 banner so user can confirm update:\n$out3", out3.contains("v8.4"))
+            assertTrue("Expected v8.5.0 banner so user can confirm update:\n$out3", out3.contains("v8.5.0"))
             assertFalse("Guard must NOT intercept factory reset question:\n$out3", out3.contains("Guard intercepted"))
             assertEquals("All 3 informational questions should complete in 1 LLM call each", 3, reqCount.get())
         } finally {

@@ -716,7 +716,7 @@ def print_header(provider, model, cwd, uid, session, hist_path, auto_yes, auto_r
         mode = "INTERACTIVE | ROOT=Y/N"
     failover = "ON" if has_alt else "same-provider"
     print(dim("╭──────────────────────────────────────────────────────────────╮"))
-    print(dim("│ ") + white_bold("OPENCODE ROOT AGENT ULTRA v8.4") + dim(" • 0% tbrowser • ") + red_bold("ROOT GUARD ON") + dim(" │"))
+    print(dim("│ ") + white_bold("OPENCODE ROOT AGENT ULTRA v8.5.0") + dim(" • 0% tbrowser • ") + red_bold("ROOT GUARD ON") + dim(" │"))
     print(dim("│ ") + dim("provider: ") + white(provider) + dim("  model: ") + white(model) + dim("  failover: ") + cyan(failover))
     print(dim("│ ") + dim("cwd: ") + white(cwd) + dim("  uid: ") + (red_bold(str(uid)) if uid == 0 else green(str(uid))) + dim("  mode: ") + white(mode))
     print(dim("│ ") + dim("session: ") + white(session) + dim("  memory: ") + dim(hist_path))
@@ -959,7 +959,7 @@ def call_llm(api_base, api_key, model, messages, provider, tool_choice="auto"):
                 "Authorization": f"Bearer {api_key}",
                 "Content-Type": "application/json",
                 "Connection": "close",
-                "User-Agent": "opencode-root-agent/8.4",
+                "User-Agent": "opencode-root-agent/8.5.0",
             },
             method="POST",
         )

@@ -304,7 +304,7 @@ fun TermuxCommandCenterSheet(
                                 )
                                 Button(
                                     onClick = {
-                                        val installCmd = "curl -s ${serverStatus.termuxUrl}/cli.sh > tbrowser && chmod +x tbrowser && mv tbrowser \$PREFIX/bin/"
+                                        val installCmd = "curl -fsSL ${serverStatus.termuxUrl}/cli.sh -o \"\$PREFIX/bin/tbrowser\" && chmod +x \"\$PREFIX/bin/tbrowser\""
                                         copyToClipboard(installCmd, "Termux setup command copied! Open Termux and paste.")
                                     },
                                     colors = ButtonDefaults.buttonColors(containerColor = Emerald500),
@@ -324,7 +324,7 @@ fun TermuxCommandCenterSheet(
 
                             Spacer(modifier = Modifier.height(4.dp))
                             Text(
-                                text = "curl -s ${serverStatus.termuxUrl}/cli.sh > tbrowser && chmod +x tbrowser && mv tbrowser \$PREFIX/bin/",
+                                text = "curl -fsSL ${serverStatus.termuxUrl}/cli.sh -o \"\$PREFIX/bin/tbrowser\" && chmod +x \"\$PREFIX/bin/tbrowser\"",
                                 fontSize = 10.sp,
                                 fontFamily = FontFamily.Monospace,
                                 color = TerminalTextGreen,
@@ -844,7 +844,7 @@ tbrowser headless stop
                 description = "Ek baar install karo, phir Termux me seedha yeh commands chalao:",
                 code = """
 # Step 1: Install in Termux (One-time)
-curl -s http://127.0.0.1:$port/cli.sh > tbrowser && chmod +x tbrowser && mv tbrowser ${'$'}PREFIX/bin/
+curl -fsSL http://127.0.0.1:$port/cli.sh -o "${'$'}PREFIX/bin/tbrowser" && chmod +x "${'$'}PREFIX/bin/tbrowser"
 
 # Step 2: Use in Termux:
 tbrowser open "https://google.com"
