@@ -652,36 +652,57 @@ TBCONF
                     if command -v su >/dev/null 2>&1; then
                         echo "[*] Silently installing updated APK via root (pm install -r -d — keeping all data)..."
                         _apk_size=${d}(wc -c < "${d}tmp_apk" 2>/dev/null | tr -d '[:space:]')
+                        _clean_env="env -i PATH=/system/bin:/system/xbin:/product/bin:/apex/com.android.runtime/bin:/apex/com.android.art/bin ANDROID_ROOT=/system ANDROID_DATA=/data"
+                        _su_mode="su"
+                        if su -mm -c "true" >/dev/null 2>&1; then
+                            _su_mode="su -mm"
+                        fi
                         _run_pm_install() {
-                            local _out _rc
-                            # Method 1: sanitized root env + /data/local/tmp + SELinux shell_data_file context
-                            _out=${d}(su -c "unset LD_LIBRARY_PATH LD_PRELOAD; export PATH=/system/bin:/system/xbin:/product/bin:/apex/com.android.runtime/bin:/apex/com.android.art/bin:\${d}PATH; cp '${d}tmp_apk' /data/local/tmp/tbrowser_update.apk && chmod 644 /data/local/tmp/tbrowser_update.apk && (command -v chcon >/dev/null 2>&1 && chcon u:object_r:shell_data_file:s0 /data/local/tmp/tbrowser_update.apk 2>/dev/null || true) && /system/bin/pm install -r -d /data/local/tmp/tbrowser_update.apk; rc=\${d}?; rm -f /data/local/tmp/tbrowser_update.apk; exit \${d}rc" 2>&1)
+                            local _out _rc _staged="/data/local/tmp/tbrowser_update.apk"
+                            # Stage APK once into /data/local/tmp with readable mode & SELinux context
+                            ${d}_su_mode -c "cp '${d}tmp_apk' '${d}_staged' && chmod 644 '${d}_staged' && (command -v chcon >/dev/null 2>&1 && chcon u:object_r:shell_data_file:s0 '${d}_staged' 2>/dev/null || true)" >/dev/null 2>&1 || true
+
+                            # Method 1: clean env -i + --user 0 + </dev/null via /system/bin/pm
+                            _out=${d}(${d}_su_mode -c "${d}_clean_env /system/bin/pm install -r -d --user 0 '${d}_staged' </dev/null" 2>&1)
                             _rc=${d}?
                             if [ "${d}_rc" -eq 0 ] && printf '%s' "${d}_out" | grep -qi "Success"; then
+                                ${d}_su_mode -c "rm -f '${d}_staged'" >/dev/null 2>&1 || true
                                 pm_out="${d}_out"; pm_rc=0; return 0
                             fi
                             if printf '%s' "${d}_out" | grep -qi "INSTALL_FAILED_UPDATE_INCOMPATIBLE"; then
+                                ${d}_su_mode -c "rm -f '${d}_staged'" >/dev/null 2>&1 || true
                                 pm_out="${d}_out"; pm_rc=${d}_rc; return "${d}_rc"
                             fi
-                            # Method 2: stream APK over stdin (-S) to bypass SELinux / mount namespace path errors (e.g. Failed transaction 2147483646)
+
+                            # Method 2: direct /system/bin/cmd package install (bypasses pm wrapper quirks)
+                            echo "    [i] Method 1 failed (${d}_out) — retrying via cmd package install..."
+                            _out=${d}(${d}_su_mode -c "${d}_clean_env /system/bin/cmd package install -r -d --user 0 '${d}_staged' </dev/null" 2>&1)
+                            _rc=${d}?
+                            if [ "${d}_rc" -eq 0 ] && printf '%s' "${d}_out" | grep -qi "Success"; then
+                                ${d}_su_mode -c "rm -f '${d}_staged'" >/dev/null 2>&1 || true
+                                pm_out="${d}_out"; pm_rc=0; return 0
+                            fi
+
+                            # Method 3: file-backed staged session (no pipe FD passed to system_server)
                             if [ -n "${d}_apk_size" ] && [ "${d}_apk_size" -gt 0 ] 2>/dev/null; then
-                                echo "    [i] Direct pm install hit error (${d}_out) — retrying via stdin stream (-S ${d}_apk_size)..."
-                                _out=${d}(su -c "unset LD_LIBRARY_PATH LD_PRELOAD; export PATH=/system/bin:/system/xbin:/product/bin:/apex/com.android.runtime/bin:/apex/com.android.art/bin:\${d}PATH; /system/bin/pm install -r -d -S ${d}_apk_size" < "${d}tmp_apk" 2>&1)
+                                echo "    [i] Method 2 failed (${d}_out) — retrying via staged pm session..."
+                                _out=${d}(${d}_su_mode -c "${d}_clean_env /system/bin/sh -c 'sid=\${d}(/system/bin/pm install-create -r -d -S ${d}_apk_size 2>&1 | sed -n \"s/.*\\[\\([0-9][0-9]*\\)\\].*/\\1/p\" | head -n 1); [ -n \"\${d}sid\" ] || { echo \"install-create failed\"; exit 2; }; /system/bin/pm install-write -S ${d}_apk_size \"\${d}sid\" base.apk \"${d}_staged\" && /system/bin/pm install-commit \"\${d}sid\"' </dev/null" 2>&1)
                                 _rc=${d}?
                                 if [ "${d}_rc" -eq 0 ] && printf '%s' "${d}_out" | grep -qi "Success"; then
+                                    ${d}_su_mode -c "rm -f '${d}_staged'" >/dev/null 2>&1 || true
                                     pm_out="${d}_out"; pm_rc=0; return 0
                                 fi
-                                if printf '%s' "${d}_out" | grep -qi "INSTALL_FAILED_UPDATE_INCOMPATIBLE"; then
-                                    pm_out="${d}_out"; pm_rc=${d}_rc; return "${d}_rc"
-                                fi
-                                # Method 3: Android staged install session (install-create / write / commit)
-                                echo "    [i] Stream install hit error (${d}_out) — retrying via staged pm session..."
-                                _out=${d}(su -c "unset LD_LIBRARY_PATH LD_PRELOAD; export PATH=/system/bin:/system/xbin:/product/bin:/apex/com.android.runtime/bin:/apex/com.android.art/bin:\${d}PATH; sid=\${d}(/system/bin/pm install-create -r -d -S ${d}_apk_size 2>&1 | sed -n 's/.*\[\([0-9][0-9]*\)\].*/\1/p' | head -n 1); [ -n \"\${d}sid\" ] || { echo 'install-create failed'; exit 2; }; /system/bin/pm install-write -S ${d}_apk_size \"\${d}sid\" base.apk - && /system/bin/pm install-commit \"\${d}sid\"" < "${d}tmp_apk" 2>&1)
+
+                                # Method 4: stdin stream (-S) fallback
+                                echo "    [i] Method 3 failed (${d}_out) — retrying via stdin stream (-S ${d}_apk_size)..."
+                                _out=${d}(${d}_su_mode -c "${d}_clean_env /system/bin/pm install -r -d -S ${d}_apk_size" < "${d}tmp_apk" 2>&1)
                                 _rc=${d}?
                                 if [ "${d}_rc" -eq 0 ] && printf '%s' "${d}_out" | grep -qi "Success"; then
+                                    ${d}_su_mode -c "rm -f '${d}_staged'" >/dev/null 2>&1 || true
                                     pm_out="${d}_out"; pm_rc=0; return 0
                                 fi
                             fi
+                            ${d}_su_mode -c "rm -f '${d}_staged'" >/dev/null 2>&1 || true
                             pm_out="${d}_out"; pm_rc=${d}_rc; return "${d}_rc"
                         }
                         pm_out=""; pm_rc=1
@@ -689,7 +710,7 @@ TBCONF
                         echo "    ${d}pm_out"
                         if [ "${d}pm_rc" -ne 0 ] && printf '%s' "${d}pm_out" | grep -qi "INSTALL_FAILED_UPDATE_INCOMPATIBLE"; then
                             echo "[!] Signature mismatch detected — switching cleanly to persistent signature via root..."
-                            su -c "unset LD_LIBRARY_PATH LD_PRELOAD; /system/bin/pm uninstall com.aistudio.termuxbrowser.mzpqv >/dev/null 2>&1 || true" >/dev/null 2>&1 || true
+                            ${d}_su_mode -c "${d}_clean_env /system/bin/pm uninstall com.aistudio.termuxbrowser.mzpqv >/dev/null 2>&1 || true" >/dev/null 2>&1 || true
                             _run_pm_install
                             echo "    ${d}pm_out"
                         fi
@@ -704,7 +725,7 @@ TBCONF
                                 am start-foreground-service -n com.aistudio.termuxbrowser.mzpqv/com.example.service.TermuxBrowserService --es action start >/dev/null 2>&1 || \
                                 am startservice -n com.aistudio.termuxbrowser.mzpqv/com.example.service.TermuxBrowserService --es action start >/dev/null 2>&1 || true
                             fi
-                            su -c "unset LD_LIBRARY_PATH LD_PRELOAD; export PATH=/system/bin:/system/xbin:\${d}PATH; /system/bin/am start-foreground-service -n com.aistudio.termuxbrowser.mzpqv/com.example.service.TermuxBrowserService --es action start >/dev/null 2>&1 || /system/bin/am start -n com.aistudio.termuxbrowser.mzpqv/com.example.MainActivity >/dev/null 2>&1" >/dev/null 2>&1 || true
+                            ${d}_su_mode -c "${d}_clean_env /system/bin/am start-foreground-service -n com.aistudio.termuxbrowser.mzpqv/com.example.service.TermuxBrowserService --es action start >/dev/null 2>&1 || ${d}_clean_env /system/bin/am start -n com.aistudio.termuxbrowser.mzpqv/com.example.MainActivity >/dev/null 2>&1" >/dev/null 2>&1 || true
                             for _i in 1 2 3 4 5 6 7 8 9 10; do
                                 sleep 0.7
                                 if "${d}REAL_CURL" -s --connect-timeout 1 "${d}BASE/status" >/dev/null 2>&1; then
@@ -713,6 +734,9 @@ TBCONF
                             done
                         else
                             echo "[!] Root pm install failed (rc=${d}pm_rc). Check signature/root."
+                            if printf '%s' "${d}pm_out" | grep -qiE "Failed transaction|2147483646"; then
+                                echo "[i] Diagnosis: Android 'package' Binder service rejected cmd (check 'df -h /data' or reboot phone once)."
+                            fi
                             mkdir -p /sdcard/Download 2>/dev/null || true
                             cp "${d}tmp_apk" /sdcard/Download/TermuxBrowser-debug.apk 2>/dev/null && \
                                 echo "[i] Saved verified APK -> /sdcard/Download/TermuxBrowser-debug.apk (tap to install manually)" || true
