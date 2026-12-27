@@ -934,12 +934,37 @@ def strip_fake_receipts(text):
     cleaned, n = FAKE_RECEIPT_RE.subn("", text)
     return cleaned.strip(), (n > 0)
 
+def sanitize_messages_for_llm(messages):
+    out = []
+    for idx, m in enumerate(messages or []):
+        if not isinstance(m, dict):
+            continue
+        role = m.get("role")
+        if role == "system":
+            if idx == 0:
+                out.append(m)
+            else:
+                txt = str(m.get("content") or "").strip()
+                if txt:
+                    out.append({"role": "user", "content": txt})
+            continue
+        if role == "assistant" and not m.get("tool_calls") and not str(m.get("content") or "").strip():
+            continue
+        if role == "user" and not str(m.get("content") or "").strip():
+            continue
+        out.append(m)
+    last_non_sys = next((m for m in reversed(out) if m.get("role") != "system"), None)
+    if last_non_sys is None or last_non_sys.get("role") == "assistant":
+        out.append({"role": "user", "content": "Continue and respond directly or call the appropriate tool."})
+    return out
+
 def call_llm(api_base, api_key, model, messages, provider="groq", tool_choice="auto"):
     label = "Gemini" if provider == "gemini" else "Groq"
     url = api_base.rstrip("/") + "/chat/completions"
+    safe_messages = sanitize_messages_for_llm(messages)
     payload = {
         "model": model,
-        "messages": messages,
+        "messages": safe_messages,
         "tools": TOOLS,
         "tool_choice": tool_choice,
         "temperature": 0.2,
@@ -955,7 +980,7 @@ def call_llm(api_base, api_key, model, messages, provider="groq", tool_choice="a
                 "Authorization": f"Bearer {api_key}",
                 "Content-Type": "application/json",
                 "Connection": "close",
-                "User-Agent": "tbrowser-agent/8.2",
+                "User-Agent": "tbrowser-agent/8.4",
             },
             method="POST",
         )
@@ -969,7 +994,10 @@ def call_llm(api_base, api_key, model, messages, provider="groq", tool_choice="a
             except Exception:
                 pass
             if e.code == 400 and tool_choice != "auto" and ("tool_choice" in err_body.lower() or "required" in err_body.lower()):
-                return call_llm(api_base, api_key, model, messages, provider=provider, tool_choice="auto")
+                return call_llm(api_base, api_key, model, safe_messages, provider=provider, tool_choice="auto")
+            if e.code == 400 and "model turn" in err_body.lower() and attempt == 0:
+                fixed = list(safe_messages) + [{"role": "user", "content": "Respond clearly to the user request now."}]
+                return call_llm(api_base, api_key, model, fixed, provider=provider, tool_choice="auto")
             if e.code == 429 and attempt < 3:
                 wait_s = parse_retry_wait(err_body, e.headers)
                 print(f"  [i] {label} 429 rate limit — waiting {wait_s:.1f}s & retrying ({attempt + 1}/3)...", flush=True)
@@ -1080,7 +1108,7 @@ def main():
     active_msgs.extend(kept_ctx)
     active_msgs.append({"role": "user", "content": prompt})
 
-    print(f"🤖 [tbrowser-agent] provider={provider} | model={model} | session={session} | memory={len(prior_msgs)} msgs | tools={len(known_subs) or 'all'}")
+    print(f"🤖 [tbrowser-agent v8.4] provider={provider} | model={model} | session={session} | memory={len(prior_msgs)} msgs | tools={len(known_subs) or 'all'}")
     print(f"💾 History: {hist_path}")
 
     alt_provider = os.environ.get("TB_AG_ALT_PROVIDER", "").strip().lower()

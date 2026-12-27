@@ -938,7 +938,18 @@ sys.exit(p.returncode or 0)
             val out2 = p2.inputStream.bufferedReader(StandardCharsets.UTF_8).readText()
             assertEquals("Info question 2 failed:\n$out2", 0, p2.waitFor())
             assertFalse("Guard must NOT intercept explanation/advice question:\n$out2", out2.contains("Guard intercepted"))
-            assertEquals("Both informational questions should complete in 1 LLM call each", 2, reqCount.get())
+
+            // Question 3 from latest user log (factory reset question)
+            val p3 = ProcessBuilder(
+                "bash", scriptFile.absolutePath,
+                "-r", "-a", "bhai mujhe photos aur videos dono aur ye bata ki agar phone factory reset hu hua hai ", "--gemini", "--yes-all",
+                "--session", "info_s3", "--cwd", workspace.absolutePath,
+            ).redirectErrorStream(true).apply { environment().putAll(envMap) }.start()
+            val out3 = p3.inputStream.bufferedReader(StandardCharsets.UTF_8).readText()
+            assertEquals("Info question 3 failed:\n$out3", 0, p3.waitFor())
+            assertTrue("Expected v8.4 banner so user can confirm update:\n$out3", out3.contains("v8.4"))
+            assertFalse("Guard must NOT intercept factory reset question:\n$out3", out3.contains("Guard intercepted"))
+            assertEquals("All 3 informational questions should complete in 1 LLM call each", 3, reqCount.get())
         } finally {
             llmServer.stop(0)
             dir.deleteRecursively()
