@@ -12,7 +12,8 @@ object TermuxCliAgentCommands {
     echo "      --provider <gemini|groq>      Pick AI provider (or shorthand: --gemini | --groq)"
     echo "      --session <name>              Separate persistent tmp memory workspace (default: default)"
     echo "      --model <model_id>            Model override (gemini-4-hydrogen | openai/gpt-oss-120b)"
-    echo "      --steps <n>                   Max tool steps per prompt (default: 8, max: 20)"
+    echo "      --steps <n|unlimited>         Optional step cap (default: unlimited — runs until done!)"
+    echo "      --no-limit                    Explicitly run with unlimited steps"
     echo "      --yes | -y                    Auto-run standard tbrowser commands without asking"
     echo "      --yes-all | --allow-privileged Also auto-run privileged commands (root/nh-exec/install/clear)"
     echo "      --no-exec                     Plan/suggest commands only without executing"
@@ -530,7 +531,7 @@ TBUNDO
         tb_ag_session="${d}{TBROWSER_AGENT_SESSION:-default}"
         tb_ag_provider_req=""
         tb_ag_model_override=""
-        tb_ag_steps="8"
+        tb_ag_steps="0"
         tb_ag_yes="0"
         tb_ag_priv="0"
         tb_ag_noexec="0"
@@ -548,6 +549,7 @@ TBUNDO
                 --model=*) tb_ag_model_override="${d}{1#*=}"; shift ;;
                 --steps) tb_ag_steps="${d}2"; shift 2 2>/dev/null || shift ;;
                 --steps=*) tb_ag_steps="${d}{1#*=}"; shift ;;
+                --no-limit|--unlimited) tb_ag_steps="0"; shift ;;
                 --yes|-y) tb_ag_yes="1"; shift ;;
                 --yes-all|--allow-privileged) tb_ag_yes="1"; tb_ag_priv="1"; shift ;;
                 --no-exec|--plan) tb_ag_noexec="1"; shift ;;
@@ -1032,10 +1034,15 @@ def main():
     no_exec = os.environ.get("TB_AG_NOEXEC", "0") == "1"
     reset = os.environ.get("TB_AG_NEW", "0") == "1"
     known_subs = load_all_tbrowser_subs(tb_bin)
-    try:
-        max_steps = max(1, min(20, int(os.environ.get("TB_AG_STEPS", "8"))))
-    except ValueError:
-        max_steps = 8
+    raw_steps = os.environ.get("TB_AG_STEPS", "0").strip().lower()
+    if raw_steps in ("", "0", "none", "inf", "unlimited", "nolimit"):
+        max_steps = 0
+    else:
+        try:
+            parsed_steps = int(raw_steps)
+            max_steps = parsed_steps if parsed_steps > 0 else 0
+        except ValueError:
+            max_steps = 0
 
     os.makedirs(tmp_dir, exist_ok=True)
     hist_path = os.path.join(tmp_dir, f"tbrowser_agent_history_{session}.json")
@@ -1104,13 +1111,36 @@ def main():
         avail = [m for m in fetch_available_models(api_base, api_key) if (provider, m) not in failed_models]
         return pick_fallback_model(avail, cur_model, provider=provider)
 
-    for step in range(1, max_steps + 1):
+    def compact_turn_messages(msgs, keep_tail=8, max_chars=24000):
+        total = sum(len(str(m.get("content") or "")) for m in msgs)
+        if total <= max_chars or len(msgs) <= keep_tail + 2:
+            return
+        cutoff = len(msgs) - keep_tail
+        for idx in range(1, cutoff):
+            m = msgs[idx]
+            if m.get("role") == "tool":
+                c_txt = str(m.get("content") or "")
+                if len(c_txt) > 360:
+                    m["content"] = c_txt[:260] + "\n...[earlier step output compacted]"
+
+    step = 0
+    while True:
+        step += 1
+        if max_steps > 0 and step > max_steps:
+            final_answer = f"Reached max steps ({max_steps}). Run a follow-up 'tbrowser -a \"continue\"' to proceed from saved tmp memory."
+            break
         steps_used = step
+        step_lbl = f"Step {step}/{max_steps}" if max_steps > 0 else f"Step {step}"
+        compact_turn_messages(active_msgs)
         resp = None
         for _fb_try in range(8):
             try:
                 resp = call_llm(api_base, api_key, model, active_msgs, provider=provider, tool_choice=next_tool_choice)
                 next_tool_choice = "auto"
+                break
+            except KeyboardInterrupt:
+                print("\n  [i] Interrupted by user (Ctrl+C) — saving progress...")
+                aborted = True
                 break
             except Exception as e:
                 err_s = str(e)
@@ -1139,13 +1169,15 @@ def main():
                     continue
                 print(f"[!] {err_s}", file=sys.stderr)
                 if executed_digest:
-                    partial = f"Stopped early ({err_s[:160]}).\n[Commands this turn: " + " ; ".join(executed_digest) + "]"
+                    partial = f"Stopped early ({err_s[:160]})."
                     data["messages"].append({"role": "user", "content": prompt, "ts": now_iso()})
-                    data["messages"].append({"role": "assistant", "content": partial, "ts": now_iso()})
+                    data["messages"].append({"role": "assistant", "content": partial, "commands": executed_digest, "ts": now_iso()})
                     save_history(hist_path, data)
                 append_log(log_path, "USER", prompt)
                 append_log(log_path, "ERROR", err_s)
                 sys.exit(1)
+        if aborted:
+            break
         if resp is None:
             print("[!] All fallback models & providers failed.", file=sys.stderr)
             sys.exit(1)
@@ -1211,7 +1243,7 @@ def main():
 
             print("")
             priv_tag = " [PRIVILEGED]" if is_priv else ""
-            print(f"[Step {step}/{max_steps}]{priv_tag} Proposed: tbrowser {norm_cmd or raw_cmd}")
+            print(f"[{step_lbl}]{priv_tag} Proposed: tbrowser {norm_cmd or raw_cmd}")
             if reason:
                 print(f"  Reason: {reason}")
 
@@ -1273,8 +1305,6 @@ def main():
 
         if aborted:
             break
-    else:
-        final_answer = f"Reached max steps ({max_steps}). Run a follow-up 'tbrowser -a \"continue\"' to proceed from saved tmp memory."
 
     elapsed = _t_mod.time() - t_start
     tok_part = f" | {turn_tokens:,} tokens" if turn_tokens > 0 else ""

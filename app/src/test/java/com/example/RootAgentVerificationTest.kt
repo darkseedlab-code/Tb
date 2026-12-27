@@ -706,4 +706,178 @@ sys.exit(p.returncode or 0)
             dir.deleteRecursively()
         }
     }
+
+    @Test
+    fun squashedCommandGuardAndAptLockEarlyAbortWorkCleanly() {
+        val dir = Files.createTempDirectory("tb_ra_lock_").toFile()
+        val workspace = File(dir, "work").apply { mkdirs() }
+        val tmpDir = File(dir, "tmp").apply { mkdirs() }
+        val turn = AtomicInteger(0)
+        val seenRequests = CopyOnWriteArrayList<String>()
+
+        val llmServer = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        val llmPort = llmServer.address.port
+        llmServer.createContext("/v1/chat/completions") { ex ->
+            val body = ex.requestBody.bufferedReader(StandardCharsets.UTF_8).readText()
+            seenRequests.add(body)
+            val n = turn.incrementAndGet()
+            val resp = when (n) {
+                1 -> """{
+                    "choices": [{
+                        "message": {
+                            "role": "assistant",
+                            "tool_calls": [
+                                {"id":"sq1","type":"function","function":{"name":"run_shell","arguments":"{\"command\":\"pkg install openjdk-17 curl -ycurl -L -o ~/APKEditor.jar https://example.com/a.jarcd /storage/emulated/0/Downloadjava -jar ~/APKEditor.jar\",\"reason\":\"test squashed paste\"}"}}
+                            ]
+                        }
+                    }]
+                }"""
+                2 -> """{
+                    "choices": [{
+                        "message": {
+                            "role": "assistant",
+                            "tool_calls": [
+                                {"id":"lk1","type":"function","function":{"name":"run_shell","arguments":"{\"command\":\"for i in 1 2 3 4 5; do echo 'Waiting for cache lock: Could not get lock /data/data/com.termux/files/usr/var/lib/dpkg/lock-frontend. It is held by process 6254 (apt)...'; sleep 0.1; done; sleep 10\",\"reason\":\"simulate stuck apt lock\"}"}}
+                            ]
+                        }
+                    }]
+                }"""
+                3 -> """{
+                    "choices": [{
+                        "message": {
+                            "role": "assistant",
+                            "tool_calls": [
+                                {"id":"ok1","type":"function","function":{"name":"run_shell","arguments":"{\"command\":\"echo SPLIT_AND_RECOVERED_OK\",\"reason\":\"continue cleanly\"}"}}
+                            ]
+                        }
+                    }]
+                }"""
+                else -> """{"choices":[{"message":{"role":"assistant","content":"Recovered from squashed cmd and apt lock."}}]}"""
+            }
+            val bytes = resp.toByteArray(StandardCharsets.UTF_8)
+            ex.responseHeaders.add("Content-Type", "application/json")
+            ex.sendResponseHeaders(200, bytes.size.toLong())
+            ex.responseBody.use { it.write(bytes) }
+        }
+        llmServer.start()
+
+        try {
+            val scriptFile = writeScript(dir)
+            val t0 = System.currentTimeMillis()
+            val pb = ProcessBuilder(
+                "bash", scriptFile.absolutePath,
+                "-r", "-a", "Install and merge apk", "--yes-all",
+                "--session", "lock_s", "--cwd", workspace.absolutePath,
+            ).redirectErrorStream(true)
+            pb.environment().putAll(
+                mapOf(
+                    "GROQ_API_KEY" to "gsk_test_lock_123456",
+                    "GROQ_API_BASE" to "http://127.0.0.1:$llmPort/v1",
+                    "GROQ_MODEL" to "openai/gpt-oss-120b",
+                    "AGENT_PROVIDER" to "groq",
+                    "TBROWSER_AGENT_TMP" to tmpDir.absolutePath,
+                    "TBROWSER_AGENT_CONF" to File(dir, "missing.env").absolutePath,
+                )
+            )
+            val p = pb.start()
+            val out = p.inputStream.bufferedReader(StandardCharsets.UTF_8).readText()
+            val elapsedMs = System.currentTimeMillis() - t0
+            assertEquals("Lock/squashed test failed:\n$out", 0, p.waitFor())
+
+            assertTrue("Expected fast exit (<8s), took ${elapsedMs}ms", elapsedMs < 8000)
+            assertTrue("Expected SQUASHED COMMAND GUARD:\n$out", out.contains("SQUASHED COMMAND GUARD"))
+            assertTrue("Expected early apt/dpkg lock abort message:\n$out", out.contains("Stopped early: apt/dpkg lock is held by PID 6254 (apt)"))
+            assertTrue("Expected exit 75 for early lock abort:\n$out", out.contains("exit 75"))
+            val plainOut = out.replace(Regex("\u001B\\[[0-9;]*m"), "")
+            assertEquals("Expected deduped lock line printed once in stream:\n$plainOut", 1, plainOut.lines().count { it.trimStart().startsWith("Waiting for cache lock:") })
+            assertTrue("Expected SYNTAX_ERROR fed back to AI", seenRequests[1].contains("SYNTAX_ERROR"))
+            assertTrue("Expected APT_LOCK_CONFLICT fed back to AI", seenRequests[2].contains("APT_LOCK_CONFLICT"))
+            assertTrue("Expected recovery shell execution:\n$out", out.contains("SPLIT_AND_RECOVERED_OK"))
+            assertTrue("Expected final answer:\n$out", out.contains("Recovered from squashed cmd and apt lock."))
+        } finally {
+            llmServer.stop(0)
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun unlimitedStepsRunsPastThirtyUntilCompleteAndCompactsContext() {
+        val dir = Files.createTempDirectory("tb_ra_unlim_").toFile()
+        val workspace = File(dir, "work").apply { mkdirs() }
+        val tmpDir = File(dir, "tmp").apply { mkdirs() }
+        val turn = AtomicInteger(0)
+        val lastReqBody = java.util.concurrent.atomic.AtomicReference("")
+        val bigChunk = "Z".repeat(1200)
+
+        val llmServer = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        val llmPort = llmServer.address.port
+        llmServer.createContext("/v1/chat/completions") { ex ->
+            val body = ex.requestBody.bufferedReader(StandardCharsets.UTF_8).readText()
+            lastReqBody.set(body)
+            val n = turn.incrementAndGet()
+            val resp = if (n <= 32) {
+                """{
+                    "choices": [{
+                        "message": {
+                            "role": "assistant",
+                            "tool_calls": [
+                                {"id":"u_$n","type":"function","function":{"name":"run_shell","arguments":"{\"command\":\"echo STEP_${n}_${bigChunk.take(60)}\",\"reason\":\"step $n\"}"}}
+                            ]
+                        }
+                    }]
+                }"""
+            } else {
+                """{"choices":[{"message":{"role":"assistant","content":"Finished all 32 steps cleanly!"}}]}"""
+            }
+            val bytes = resp.toByteArray(StandardCharsets.UTF_8)
+            ex.responseHeaders.add("Content-Type", "application/json")
+            ex.sendResponseHeaders(200, bytes.size.toLong())
+            ex.responseBody.use { it.write(bytes) }
+        }
+        llmServer.start()
+
+        try {
+            val scriptFile = writeScript(dir)
+            val envMap = mapOf(
+                "GROQ_API_KEY" to "gsk_test_unlim_123456",
+                "GROQ_API_BASE" to "http://127.0.0.1:$llmPort/v1",
+                "GROQ_MODEL" to "openai/gpt-oss-120b",
+                "AGENT_PROVIDER" to "groq",
+                "TBROWSER_AGENT_TMP" to tmpDir.absolutePath,
+                "TBROWSER_AGENT_CONF" to File(dir, "missing.env").absolutePath,
+            )
+            // 1. Default mode MUST have NO step cap (runs all 32 tool steps + final answer = 33 steps!)
+            val pb1 = ProcessBuilder(
+                "bash", scriptFile.absolutePath,
+                "-r", "-a", "Do 32 steps until done", "--yes-all",
+                "--session", "unlim_s", "--cwd", workspace.absolutePath,
+            ).redirectErrorStream(true)
+            pb1.environment().putAll(envMap)
+            val p1 = pb1.start()
+            val out1 = p1.inputStream.bufferedReader(StandardCharsets.UTF_8).readText()
+            assertEquals("Unlimited run failed:\n$out1", 0, p1.waitFor())
+
+            assertTrue("Expected [Step 32] without /14 or /30 cap:\n$out1", out1.contains("[Step 32]"))
+            assertFalse("Must NOT hit max steps in default unlimited mode:\n$out1", out1.contains("Reached max steps"))
+            assertTrue("Expected final answer after 32 real steps:\n$out1", out1.contains("Finished all 32 steps cleanly!"))
+            assertTrue("Expected Verified: 32 real (32 shell):\n$out1", out1.contains("Verified: 32 real (32 shell)"))
+
+            // 2. Explicit --steps 2 MUST still cap at 2 if user asks for it
+            turn.set(0)
+            val pb2 = ProcessBuilder(
+                "bash", scriptFile.absolutePath,
+                "-r", "-a", "Run capped", "--yes-all", "--steps", "2",
+                "--session", "cap_s", "--cwd", workspace.absolutePath,
+            ).redirectErrorStream(true)
+            pb2.environment().putAll(envMap)
+            val p2 = pb2.start()
+            val out2 = p2.inputStream.bufferedReader(StandardCharsets.UTF_8).readText()
+            assertEquals("Capped run failed:\n$out2", 0, p2.waitFor())
+            assertTrue("Expected explicit --steps 2 label:\n$out2", out2.contains("[Step 2/2]"))
+            assertTrue("Expected explicit --steps 2 stop message:\n$out2", out2.contains("Reached max steps (2)"))
+        } finally {
+            llmServer.stop(0)
+            dir.deleteRecursively()
+        }
+    }
 }

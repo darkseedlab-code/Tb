@@ -30,7 +30,8 @@ object TermuxCliRootAgent {
     echo "      --model <model_id>            Model override (gemini-4-hydrogen | openai/gpt-oss-120b)"
     echo "      --session <name>              Separate /tmp memory workspace (default: default)"
     echo "      --cwd <dir>                   Working directory for OpenCode file/shell tools"
-    echo "      --steps <n>                   Max agent steps (default: 14, max: 30)"
+    echo "      --steps <n|unlimited>         Optional step cap (default: unlimited — runs until done!)"
+    echo "      --no-limit                    Explicitly run with unlimited steps"
     echo "      --repl                        Force interactive chat REPL mode"
     echo "      --no-exec | --plan            Preview actions & diffs without executing"
     echo "      --new | --fresh               Reset root agent /tmp session memory"
@@ -113,7 +114,7 @@ _tb_run_root_agent() {
     local _ra_session="${d}{TBROWSER_ROOT_AGENT_SESSION:-${d}{TBROWSER_AGENT_SESSION:-default}}"
     local _ra_model_override=""
     local _ra_provider_req=""
-    local _ra_steps="14"
+    local _ra_steps="0"
     local _ra_yes="0"
     local _ra_yes_root="0"
     local _ra_noexec="0"
@@ -137,6 +138,7 @@ _tb_run_root_agent() {
             --cwd=*) _ra_cwd="${d}{1#*=}"; shift ;;
             --steps) _ra_steps="${d}2"; shift 2 2>/dev/null || shift ;;
             --steps=*) _ra_steps="${d}{1#*=}"; shift ;;
+            --no-limit|--unlimited) _ra_steps="0"; shift ;;
             --yes|-y) _ra_yes="1"; shift ;;
             --yes-all|--allow-privileged|--allow-root) _ra_yes="1"; _ra_yes_root="1"; shift ;;
             --no-exec|--plan) _ra_noexec="1"; shift ;;
@@ -224,7 +226,7 @@ _tb_run_root_agent() {
     TB_RA_REPL="${d}_ra_repl" \
     TB_RA_BLOCKED_PORT="${d}{PORT:-8765}" \
     python3 -c 'import os; exec(compile(os.fdopen(3, "r", encoding="utf-8").read(), "<tbrowser-root-agent>", "exec"))' 3<<'TBROOTAGENTPY'
-import datetime, difflib, fnmatch, http.client, json, os, re, shutil, socket, ssl, subprocess, sys, time, urllib.error, urllib.parse, urllib.request
+import datetime, difflib, fnmatch, http.client, json, os, re, shutil, signal, socket, ssl, subprocess, sys, time, urllib.error, urllib.parse, urllib.request
 
 NO_COLOR = os.environ.get("NO_COLOR", "") == "1"
 
@@ -308,7 +310,10 @@ SYSTEM_PROMPT = (
     "2. NEVER fabricate command outputs, file sizes, exit codes, or '[Actions this turn: ...]' text. If you did not receive a tool response with EXIT_CODE, the command did NOT run.\n"
     "3. Prefer run_shell for Termux user-space tasks (pkg install, java, curl, Download folder) and run_root for /data/data, /system, pm install, or root-only ops.\n"
     "4. Never hide su/sudo/doas inside run_shell; call run_root directly.\n"
-    "5. Verify results from actual tool output and report concisely in plain text."
+    "5. Run ONE clean logical command per run_shell call (or separate with ' && ' / newlines). If the user pasted squashed tokens like '-ycurl', '.jarcd', 'Downloadjava', or '.apkls', split them cleanly — NEVER pass squashed commands!\n"
+    "6. Before running 'pkg update' or 'pkg install <pkg>', ALWAYS check if the tools already exist first (e.g. 'command -v java curl'). If apt/dpkg reports a lock conflict (PID holding lock), DO NOT retry pkg blindly — report the PID or proceed with already-installed tools.\n"
+    "7. If a URL returns HTTP 451 (DMCA/legal takedown) or repeated 404, DO NOT keep retrying the same URL — switch immediately to an alternative source/mirror or explain clearly to the user.\n"
+    "8. Verify results from actual tool output and report concisely in plain text."
 )
 
 TOOLS = [
@@ -956,6 +961,49 @@ CURL_METER_LINE_RE = re.compile(
     r"^\s*(?:% Total\s+% Received|Dload\s+Upload|\d+\s+[0-9.kKmMgG]+\s+\d+\s+[0-9.kKmMgG]+.*(?:--:--:--|\d+:\d+:\d+))\s*"
 )
 
+APT_LOCK_RE = re.compile(
+    r"(?:Waiting for cache lock|Could not get lock\s+\S+lock[^\n]*)(?:.*?held by process\s+(\d+)\s*\(([^)]+)\))?",
+    re.IGNORECASE,
+)
+
+# Catches pasted commands where terminal stripped newlines (e.g. -ycurl, .jarcd, Downloadjava, .apkls)
+SQUASHED_CMD_RE = re.compile(
+    r"(?:"
+    r"(?:^|\s)-y(?:curl|wget|cd|java|python3?|ls|mv|cp|mkdir|chmod|rm|pkg|apt|echo|cat|grep)\b"
+    r"|\.(?:jar|apk|zip|tar|gz|sh|py)(?:cd|ls|mv|cp|java|python3?|curl|wget|chmod|echo|rm|mkdir)\b"
+    r"|/(?:Download|Documents|sdcard|tmp)(?:java|python3?|curl|wget|ls|cd|cp|mv|rm|chmod|mkdir|echo)\b"
+    r")",
+    re.IGNORECASE,
+)
+
+def detect_squashed_command(cmd_str):
+    if not cmd_str:
+        return None
+    m = SQUASHED_CMD_RE.search(cmd_str)
+    if not m:
+        return None
+    return m.group(0).strip()
+
+def _kill_proc_group(proc):
+    try:
+        if hasattr(os, "killpg") and proc.pid:
+            os.killpg(proc.pid, signal.SIGKILL)
+            return
+    except Exception:
+        pass
+    try:
+        proc.kill()
+    except Exception:
+        pass
+
+def _shell_env(as_root=False):
+    if as_root:
+        return None
+    env = os.environ.copy()
+    env.setdefault("DEBIAN_FRONTEND", "noninteractive")
+    env.setdefault("NEEDRESTART_MODE", "a")
+    return env
+
 def clean_shell_output(raw, limit=MAX_TOOL_OUT_CHARS):
     if not raw:
         return "(no output)"
@@ -967,16 +1015,28 @@ def clean_shell_output(raw, limit=MAX_TOOL_OUT_CHARS):
         lines.append(ln)
     kept = []
     meter_count = 0
+    last_ln = None
+    dup_skipped = 0
     for ln in lines:
         if CURL_METER_LINE_RE.match(ln):
             meter_count += 1
             continue
+        if ln.strip() and ln.strip() == last_ln:
+            dup_skipped += 1
+            continue
+        if dup_skipped > 0:
+            kept.append(f"... [repeated {dup_skipped} more time(s)]")
+            dup_skipped = 0
         kept.append(ln)
+        if ln.strip():
+            last_ln = ln.strip()
+    if dup_skipped > 0:
+        kept.append(f"... [repeated {dup_skipped} more time(s)]")
     if meter_count > 0 and kept:
         cleaned = "\n".join(kept).strip()
         raw = f"[curl progress omitted]\n{cleaned}" if cleaned else "\n".join(lines[-3:]).strip()
     else:
-        raw = "\n".join(lines).strip()
+        raw = "\n".join(kept).strip()
     if not raw:
         return "(no output)"
     if len(raw) <= limit:
@@ -999,20 +1059,28 @@ def exec_shell_cmd(command, cwd, as_root=False, stream=False):
             argv = [su_bin, "-c", command]
     else:
         argv = [shell_bin, "-c", command]
+    run_env = _shell_env(as_root=as_root)
     try:
         if stream:
             proc = subprocess.Popen(
                 argv,
                 cwd=cwd,
+                env=run_env,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
                 text=True,
                 bufsize=1,
                 shell=False,
+                start_new_session=True,
             )
             collected = []
             printed = 0
             meter_skipped = 0
+            last_printed_ln = None
+            dup_repeat_count = 0
+            lock_hits = 0
+            lock_pid = ""
+            lock_proc = ""
             try:
                 assert proc.stdout is not None
                 for raw_ln in proc.stdout:
@@ -1021,20 +1089,56 @@ def exec_shell_cmd(command, cwd, as_root=False, stream=False):
                     if "\r" in ln:
                         parts = [p for p in ln.split("\r") if p.strip()]
                         ln = parts[-1] if parts else ""
-                    if not ln.strip():
+                    s_ln = ln.strip()
+                    if not s_ln:
                         continue
                     if CURL_METER_LINE_RE.match(ln):
                         meter_skipped += 1
                         continue
+                    lm = APT_LOCK_RE.search(s_ln)
+                    if lm:
+                        lock_hits += 1
+                        if lm.group(1):
+                            lock_pid = lm.group(1)
+                        if lm.group(2):
+                            lock_proc = lm.group(2)
+                        if lock_hits >= 3:
+                            _kill_proc_group(proc)
+                            try:
+                                proc.wait(timeout=3)
+                            except Exception:
+                                pass
+                            holder = f"PID {lock_pid} ({lock_proc or 'apt'})" if lock_pid else "another apt/pkg process"
+                            print(yellow(f"   [!] Stopped early: apt/dpkg lock is held by {holder} (avoiding 300s hang)."), flush=True)
+                            hint = (
+                                f"APT_LOCK_CONFLICT: dpkg/apt lock is held by {holder}. "
+                                "Killed waiting apt process cleanly so no orphan lock was left. "
+                                "DO NOT retry pkg install blindly! First check 'command -v java curl' — "
+                                "if already installed, skip pkg completely and continue with the next command. "
+                                + (f"If still missing, check whether {holder} is stuck with 'ps -p {lock_pid} -o pid,etime,cmd'." if lock_pid else "Otherwise check running apt/dpkg processes.")
+                            )
+                            return 75, clean_shell_output("".join(collected)) + "\n" + hint, int((time.time() - t0) * 1000)
+                    if s_ln == last_printed_ln:
+                        dup_repeat_count += 1
+                        continue
+                    if dup_repeat_count > 0:
+                        print(dim(f"   [repeated {dup_repeat_count} more time(s)]"), flush=True)
+                        dup_repeat_count = 0
                     if printed < 80:
                         print(white(f"   {ln}"), flush=True)
                         printed += 1
+                    last_printed_ln = s_ln
                     if time.time() - t0 > 300:
-                        proc.kill()
+                        _kill_proc_group(proc)
                         return 124, clean_shell_output("".join(collected)) + "\nCommand timed out after 300s", int((time.time() - t0) * 1000)
+                if dup_repeat_count > 0:
+                    print(dim(f"   [repeated {dup_repeat_count} more time(s)]"), flush=True)
                 rc = proc.wait(timeout=30)
+            except KeyboardInterrupt:
+                _kill_proc_group(proc)
+                raise
             except subprocess.TimeoutExpired:
-                proc.kill()
+                _kill_proc_group(proc)
                 return 124, clean_shell_output("".join(collected)) + "\nCommand timed out after 300s", int((time.time() - t0) * 1000)
             if meter_skipped > 0:
                 print(dim(f"   [curl progress omitted: {meter_skipped} lines]"), flush=True)
@@ -1043,19 +1147,25 @@ def exec_shell_cmd(command, cwd, as_root=False, stream=False):
             ms = int((time.time() - t0) * 1000)
             return rc, clean_shell_output("".join(collected)), ms
 
-        proc = subprocess.run(
+        proc = subprocess.Popen(
             argv,
             cwd=cwd,
+            env=run_env,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             text=True,
-            timeout=300,
             shell=False,
+            start_new_session=True,
         )
+        try:
+            out_txt, _ = proc.communicate(timeout=300)
+        except subprocess.TimeoutExpired:
+            _kill_proc_group(proc)
+            return 124, "Command timed out after 300s", int((time.time() - t0) * 1000)
         ms = int((time.time() - t0) * 1000)
-        return proc.returncode, clean_shell_output(proc.stdout or ""), ms
-    except subprocess.TimeoutExpired:
-        return 124, "Command timed out after 300s", int((time.time() - t0) * 1000)
+        return proc.returncode, clean_shell_output(out_txt or ""), ms
+    except KeyboardInterrupt:
+        raise
     except Exception as e:
         return 1, f"Execution error: {e}", int((time.time() - t0) * 1000)
 
@@ -1289,10 +1399,15 @@ class AgentState:
         self.no_exec = os.environ.get("TB_RA_NOEXEC", "0") == "1"
         self.reset = os.environ.get("TB_RA_NEW", "0") == "1"
         self.blocked_port = os.environ.get("TB_RA_BLOCKED_PORT", "8765").strip() or "8765"
-        try:
-            self.max_steps = max(1, min(30, int(os.environ.get("TB_RA_STEPS", "14"))))
-        except ValueError:
-            self.max_steps = 14
+        raw_steps = os.environ.get("TB_RA_STEPS", "0").strip().lower()
+        if raw_steps in ("", "0", "none", "inf", "unlimited", "nolimit"):
+            self.max_steps = 0
+        else:
+            try:
+                parsed_steps = int(raw_steps)
+                self.max_steps = parsed_steps if parsed_steps > 0 else 0
+            except ValueError:
+                self.max_steps = 0
         os.makedirs(self.tmp_dir, exist_ok=True)
         self.hist_path = os.path.join(self.tmp_dir, f"tbrowser_root_agent_history_{self.session}.json")
         self.log_path = os.path.join(self.tmp_dir, f"tbrowser_root_agent_prompts_{self.session}.log")
@@ -1358,13 +1473,36 @@ def run_turn(st, prompt):
                     return cand
         return None
 
-    for step in range(1, st.max_steps + 1):
+    def compact_turn_messages(msgs, keep_tail=8, max_chars=24000):
+        total = sum(len(str(m.get("content") or "")) for m in msgs)
+        if total <= max_chars or len(msgs) <= keep_tail + 2:
+            return
+        cutoff = len(msgs) - keep_tail
+        for idx in range(1, cutoff):
+            m = msgs[idx]
+            if m.get("role") == "tool":
+                c_txt = str(m.get("content") or "")
+                if len(c_txt) > 360:
+                    m["content"] = c_txt[:260] + "\n...[earlier step output compacted]"
+
+    step = 0
+    while True:
+        step += 1
+        if st.max_steps > 0 and step > st.max_steps:
+            final_answer = f"Reached max steps ({st.max_steps}). Run a follow-up 'tbrowser -r -a \"continue\" --yes-all' to keep going from saved memory."
+            break
         steps_used = step
+        step_lbl = f"Step {step}/{st.max_steps}" if st.max_steps > 0 else f"Step {step}"
+        compact_turn_messages(active_msgs)
         resp = None
         for _fb_try in range(8):
             try:
                 resp = call_llm(st.api_base, st.api_key, st.model, active_msgs, st.provider, tool_choice=next_tool_choice)
                 next_tool_choice = "auto"
+                break
+            except KeyboardInterrupt:
+                print(yellow("\n  [i] Interrupted by user (Ctrl+C) — saving progress..."))
+                aborted = True
                 break
             except Exception as e:
                 err_s = str(e)
@@ -1405,6 +1543,8 @@ def run_turn(st, prompt):
                 append_log(st.log_path, "USER", prompt)
                 append_log(st.log_path, "ERROR", err_s)
                 return 1
+        if aborted:
+            break
         if resp is None:
             print(red_bold("[!] All fallback models & providers failed."), file=sys.stderr)
             return 1
@@ -1513,12 +1653,12 @@ def run_turn(st, prompt):
 
                 if is_root_cmd:
                     badge = "ROOT ESCALATION" if escalated else "ROOT COMMAND"
-                    print(red_bold(f"┌─ [Step {step}/{st.max_steps}] ⚠ {badge} (su) ─────────────────────"))
+                    print(red_bold(f"┌─ [{step_lbl}] ⚠ {badge} (su) ─────────────────────"))
                     if reason:
                         print(white(f"│  reason : {reason}"))
                     print(red_bold(f"│  # {cmd_str}"))
                 else:
-                    print(dim(f"┌─ [Step {step}/{st.max_steps}] ") + green_bold("SHELL") + dim(" ────────────────────────────────"))
+                    print(dim(f"┌─ [{step_lbl}] ") + green_bold("SHELL") + dim(" ────────────────────────────────"))
                     if reason:
                         print(white(f"│  reason : {reason}"))
                     print(green(f"│  \x24 {cmd_str}"))
@@ -1528,6 +1668,22 @@ def run_turn(st, prompt):
                     print(red_bold(f"└─ 🛑 BLOCKED BY BRICK-GUARD: {block_reason}"))
                     executed_digest.append(f"BLOCKED `{cmd_str[:80]}`")
                     active_msgs.append({"role": "tool", "tool_call_id": tc_id, "content": f"BLOCKED: {block_reason}"})
+                    continue
+
+                squashed_tok = detect_squashed_command(cmd_str)
+                if squashed_tok:
+                    print(yellow(f"└─ ⚠ SQUASHED COMMAND GUARD: caught missing newline/space near '{squashed_tok}' — asking AI to split cleanly."))
+                    executed_digest.append(f"REJECTED_SQUASHED `{squashed_tok}`")
+                    active_msgs.append({
+                        "role": "tool",
+                        "tool_call_id": tc_id,
+                        "content": (
+                            f"SYNTAX_ERROR: Command contains squashed/concatenated tokens near '{squashed_tok}' "
+                            "(likely missing newline or ' && ' from pasted text). "
+                            "Split it into clean separate run_shell calls (one logical command per call). "
+                            "Also check 'command -v java curl' before calling 'pkg install'!"
+                        ),
+                    })
                     continue
 
                 if st.no_exec:
@@ -1592,7 +1748,7 @@ def run_turn(st, prompt):
 
             elif fn_name == "read_file":
                 target = str(args.get("path") or "")
-                print(dim(f"┌─ [Step {step}/{st.max_steps}] ") + cyan("READ") + dim(f" {target}"))
+                print(dim(f"┌─ [{step_lbl}] ") + cyan("READ") + dim(f" {target}"))
                 ok, res, meta = tool_read_file(st.cwd, args)
                 print((green("└─ ✓ ") + dim(meta)) if ok else (red("└─ ✗ ") + red(res)))
                 real_exec_counts["other"] += 1
@@ -1601,7 +1757,7 @@ def run_turn(st, prompt):
 
             elif fn_name == "list_dir":
                 target = str(args.get("path") or ".")
-                print(dim(f"┌─ [Step {step}/{st.max_steps}] ") + cyan("LIST") + dim(f" {target}"))
+                print(dim(f"┌─ [{step_lbl}] ") + cyan("LIST") + dim(f" {target}"))
                 ok, res, meta = tool_list_dir(st.cwd, args)
                 print((green("└─ ✓ ") + dim(meta)) if ok else (red("└─ ✗ ") + red(res)))
                 real_exec_counts["other"] += 1
@@ -1611,7 +1767,7 @@ def run_turn(st, prompt):
             elif fn_name == "search_files":
                 pat = str(args.get("pattern") or "")
                 target = str(args.get("path") or ".")
-                print(dim(f"┌─ [Step {step}/{st.max_steps}] ") + cyan("SEARCH") + dim(f" /{pat}/ in {target}"))
+                print(dim(f"┌─ [{step_lbl}] ") + cyan("SEARCH") + dim(f" /{pat}/ in {target}"))
                 ok, res, meta = tool_search_files(st.cwd, args)
                 print((green("└─ ✓ ") + dim(meta)) if ok else (red("└─ ✗ ") + red(res)))
                 real_exec_counts["other"] += 1
@@ -1621,7 +1777,7 @@ def run_turn(st, prompt):
             elif fn_name == "glob_files":
                 pat = str(args.get("pattern") or "")
                 target = str(args.get("path") or ".")
-                print(dim(f"┌─ [Step {step}/{st.max_steps}] ") + cyan("GLOB") + dim(f" {pat} in {target}"))
+                print(dim(f"┌─ [{step_lbl}] ") + cyan("GLOB") + dim(f" {pat} in {target}"))
                 ok, res, meta = tool_glob_files(st.cwd, args)
                 print((green("└─ ✓ ") + dim(meta)) if ok else (red("└─ ✗ ") + red(res)))
                 real_exec_counts["other"] += 1
@@ -1630,7 +1786,7 @@ def run_turn(st, prompt):
 
             elif fn_name == "fetch_url":
                 url = str(args.get("url") or "")
-                print(dim(f"┌─ [Step {step}/{st.max_steps}] ") + cyan("FETCH") + dim(f" {url}"))
+                print(dim(f"┌─ [{step_lbl}] ") + cyan("FETCH") + dim(f" {url}"))
                 ok, res, meta = tool_fetch_url(args, st.blocked_port)
                 print((green("└─ ✓ ") + dim(meta)) if ok else (red("└─ ✗ ") + red(res)))
                 real_exec_counts["other"] += 1
@@ -1638,7 +1794,7 @@ def run_turn(st, prompt):
                 active_msgs.append({"role": "tool", "tool_call_id": tc_id, "content": res})
 
             elif fn_name == "undo_last_edit":
-                print(dim(f"┌─ [Step {step}/{st.max_steps}] ") + yellow("UNDO"))
+                print(dim(f"┌─ [{step_lbl}] ") + yellow("UNDO"))
                 if st.no_exec:
                     print(dim("└─ [plan-only] skipped (--no-exec)"))
                     active_msgs.append({"role": "tool", "tool_call_id": tc_id, "content": "PLAN_ONLY: undo skipped."})
@@ -1652,7 +1808,7 @@ def run_turn(st, prompt):
             elif fn_name in ("write_file", "edit_file"):
                 target = str(args.get("path") or "")
                 label = "WRITE" if fn_name == "write_file" else "EDIT"
-                print(dim(f"┌─ [Step {step}/{st.max_steps}] ") + green_bold(label) + dim(f" {target}"))
+                print(dim(f"┌─ [{step_lbl}] ") + green_bold(label) + dim(f" {target}"))
                 if st.no_exec:
                     print(dim("└─ [plan-only] skipped (--no-exec)"))
                     active_msgs.append({"role": "tool", "tool_call_id": tc_id, "content": f"PLAN_ONLY: skipped {label} {target}"})
@@ -1692,8 +1848,6 @@ def run_turn(st, prompt):
 
         if aborted:
             break
-    else:
-        final_answer = f"Reached max steps ({st.max_steps}). Run a follow-up 'tbrowser -r -a \"continue\" --yes-all' to keep going from saved memory."
 
     elapsed = time.time() - t_start
     if final_answer:
