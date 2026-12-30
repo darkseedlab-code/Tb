@@ -41,8 +41,17 @@ class TermuxBrowserService : Service() {
             try {
                 ContextCompat.startForegroundService(context, intent)
             } catch (e: Exception) {
-                Log.e(TAG, "Failed to start foreground service, falling back to startService", e)
-                context.startService(intent)
+                Log.w(TAG, "startForegroundService rejected, trying startService fallback", e)
+                try {
+                    context.startService(intent)
+                } catch (e2: Exception) {
+                    Log.w(TAG, "startService also blocked by OS background policy; starting in-process server only", e2)
+                    try {
+                        ServerManager.start(context.applicationContext, 8765)
+                    } catch (e3: Exception) {
+                        Log.e(TAG, "In-process server start failed", e3)
+                    }
+                }
             }
         }
 
@@ -50,7 +59,13 @@ class TermuxBrowserService : Service() {
             val intent = Intent(context, TermuxBrowserService::class.java).apply {
                 action = ACTION_STOP
             }
-            context.startService(intent)
+            try {
+                context.startService(intent)
+            } catch (e: Exception) {
+                Log.w(TAG, "Could not send ACTION_STOP to service; stopping ServerManager directly", e)
+                isServiceRunning = false
+                ServerManager.stop()
+            }
         }
     }
 
@@ -69,19 +84,35 @@ class TermuxBrowserService : Service() {
         }
 
         Log.d(TAG, "Starting TermuxBrowserService in foreground")
-        startForegroundInternal()
+        val fgOk = startForegroundInternal()
+        if (!fgOk) {
+            isServiceRunning = false
+            // Still ensure local server runs if possible, then exit service cleanly so OS doesn't raise ForegroundServiceDidNotStartInTimeException
+            try {
+                val port = intent?.getIntExtra("port", 8765) ?: 8765
+                ServerManager.start(applicationContext, port)
+            } catch (e: Exception) {
+                Log.e(TAG, "Fallback server start failed", e)
+            }
+            stopSelf(startId)
+            return START_NOT_STICKY
+        }
         isServiceRunning = true
 
         val port = intent?.getIntExtra("port", 8765) ?: 8765
-        ServerManager.start(applicationContext, port)
+        try {
+            ServerManager.start(applicationContext, port)
+        } catch (e: Exception) {
+            Log.e(TAG, "Error starting ServerManager", e)
+        }
 
         return START_STICKY
     }
 
-    private fun startForegroundInternal() {
+    private fun startForegroundInternal(): Boolean {
         val notification = buildNotification("Port 8765 | Headless Engine Ready")
 
-        try {
+        return try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 startForeground(
                     NOTIFICATION_ID,
@@ -91,21 +122,38 @@ class TermuxBrowserService : Service() {
             } else {
                 startForeground(NOTIFICATION_ID, notification)
             }
+            true
         } catch (e: Exception) {
             Log.e(TAG, "Error starting foreground notification", e)
+            false
         }
     }
 
     private fun stopServiceInternal() {
         isServiceRunning = false
         ServerManager.stop()
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
-            stopForeground(STOP_FOREGROUND_REMOVE)
-        } else {
-            @Suppress("DEPRECATION")
-            stopForeground(true)
+        ServerManager.releaseHeadless()
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                stopForeground(STOP_FOREGROUND_REMOVE)
+            } else {
+                @Suppress("DEPRECATION")
+                stopForeground(true)
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "Error stopping foreground state", e)
         }
         stopSelf()
+    }
+
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        ServerManager.trimMemory(level)
+    }
+
+    override fun onLowMemory() {
+        super.onLowMemory()
+        ServerManager.releaseHeadless()
     }
 
     override fun onDestroy() {

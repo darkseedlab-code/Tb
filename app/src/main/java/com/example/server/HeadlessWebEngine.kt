@@ -1,14 +1,19 @@
 package com.example.server
 
+import android.content.ComponentCallbacks2
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.Canvas
-import android.util.Log
 import android.net.http.SslError
+import android.os.Handler
+import android.os.Looper
+import android.util.Log
 import android.view.View
 import android.webkit.CookieManager
+import android.webkit.RenderProcessGoneDetail
 import android.webkit.SslErrorHandler
 import android.webkit.WebChromeClient
+import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
@@ -71,7 +76,8 @@ class HeadlessWebEngine(private val context: Context) : BrowserController {
                 loadWithOverviewMode = true
                 loadsImagesAutomatically = !isFastMode
                 blockNetworkImage = isFastMode
-                offscreenPreRaster = true
+                // Speed and rendering optimizations (disable offscreenPreRaster in headless to save GPU RAM)
+                offscreenPreRaster = false
                 builtInZoomControls = false
                 displayZoomControls = false
                 mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
@@ -145,10 +151,25 @@ class HeadlessWebEngine(private val context: Context) : BrowserController {
                     }
                 }
 
-                override fun onReceivedError(view: WebView?, errorCode: Int, description: String?, failingUrl: String?) {
-                    super.onReceivedError(view, errorCode, description, failingUrl)
+                override fun onReceivedError(view: WebView?, request: WebResourceRequest?, error: WebResourceError?) {
+                    super.onReceivedError(view, request, error)
+                    if (request?.isForMainFrame == true) {
+                        this@HeadlessWebEngine.isLoading = false
+                        loadDeferred?.complete(false)
+                    }
+                }
+
+                override fun onRenderProcessGone(view: WebView?, detail: RenderProcessGoneDetail?): Boolean {
+                    val didCrash = detail?.didCrash() ?: false
+                    Log.w("HeadlessWebEngine", "Headless WebView render process exited (didCrash=$didCrash). Releasing safely...")
                     this@HeadlessWebEngine.isLoading = false
                     loadDeferred?.complete(false)
+                    loadDeferred = null
+                    destroyWebViewInstance(view)
+                    if (this@HeadlessWebEngine.webView === view) {
+                        this@HeadlessWebEngine.webView = null
+                    }
+                    return true
                 }
             }
 
@@ -170,9 +191,62 @@ class HeadlessWebEngine(private val context: Context) : BrowserController {
         wv
     }
 
+    private fun destroyWebViewInstance(wv: WebView?) {
+        if (wv == null) return
+        try {
+            wv.stopLoading()
+            wv.removeJavascriptInterface("TermuxProxyBridge")
+            wv.clearHistory()
+            wv.onPause()
+            wv.destroy()
+        } catch (e: Throwable) {
+            Log.w("HeadlessWebEngine", "Safe destroy WebView error", e)
+        }
+    }
+
+    fun releaseWebView() {
+        val action = Runnable {
+            loadDeferred?.complete(false)
+            loadDeferred = null
+            isLoading = false
+            val wv = webView
+            webView = null
+            destroyWebViewInstance(wv)
+        }
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            action.run()
+        } else {
+            Handler(Looper.getMainLooper()).post(action)
+        }
+    }
+
+    fun trimMemory(level: Int) {
+        val action = Runnable {
+            try {
+                if (level >= ComponentCallbacks2.TRIM_MEMORY_BACKGROUND) {
+                    webView?.clearCache(false)
+                    webView?.freeMemory()
+                }
+                if (level >= ComponentCallbacks2.TRIM_MEMORY_MODERATE && !isLoading) {
+                    releaseWebView()
+                }
+            } catch (e: Throwable) {
+                Log.w("HeadlessWebEngine", "trimMemory error", e)
+            }
+        }
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            action.run()
+        } else {
+            Handler(Looper.getMainLooper()).post(action)
+        }
+    }
+
     override suspend fun openUrl(url: String, tabId: String?, waitForLoad: Boolean): Boolean {
         return withContext(Dispatchers.Main) {
-            val wv = ensureWebView()
+            val wv = try { ensureWebView() } catch (e: Throwable) {
+                Log.e("HeadlessWebEngine", "Unable to initialize headless WebView", e)
+                return@withContext false
+            }
             val formatted = when {
                 url.startsWith("http://") || url.startsWith("https://") ||
                 url.startsWith("file://") || url.startsWith("about:") -> url
@@ -184,10 +258,18 @@ class HeadlessWebEngine(private val context: Context) : BrowserController {
             isLoading = true
             progress = 0
 
+            loadDeferred?.complete(false)
             val deferred = CompletableDeferred<Boolean>()
             loadDeferred = deferred
 
-            wv.loadUrl(formatted)
+            try {
+                wv.loadUrl(formatted)
+            } catch (e: Throwable) {
+                Log.e("HeadlessWebEngine", "loadUrl failed", e)
+                isLoading = false
+                deferred.complete(false)
+                return@withContext false
+            }
 
             if (waitForLoad) {
                 withTimeoutOrNull(15000) {
@@ -223,19 +305,26 @@ class HeadlessWebEngine(private val context: Context) : BrowserController {
 
     override suspend fun executeJs(script: String, tabId: String?): String {
         return withContext(Dispatchers.Main) {
-            val wv = ensureWebView()
+            val wv = try { ensureWebView() } catch (e: Throwable) {
+                return@withContext "{\"error\": \"WebView unavailable: ${e.message}\"}"
+            }
             val deferred = CompletableDeferred<String>()
-            wv.evaluateJavascript(script) { res ->
-                val clean = if (res != null && res.startsWith("\"") && res.endsWith("\"") && res.length >= 2) {
-                    res.substring(1, res.length - 1)
-                        .replace("\\\"", "\"")
-                        .replace("\\n", "\n")
-                        .replace("\\t", "\t")
-                        .replace("\\\\", "\\")
-                } else {
-                    res ?: "null"
+            try {
+                wv.evaluateJavascript(script) { res ->
+                    val clean = if (res != null && res.startsWith("\"") && res.endsWith("\"") && res.length >= 2) {
+                        res.substring(1, res.length - 1)
+                            .replace("\\\"", "\"")
+                            .replace("\\n", "\n")
+                            .replace("\\t", "\t")
+                            .replace("\\\\", "\\")
+                    } else {
+                        res ?: "null"
+                    }
+                    deferred.complete(clean)
                 }
-                deferred.complete(clean)
+            } catch (e: Throwable) {
+                Log.e("HeadlessWebEngine", "evaluateJavascript failed", e)
+                return@withContext "{\"error\": \"${e.message}\"}"
             }
             withTimeoutOrNull(10000) { deferred.await() } ?: "timeout"
         }
@@ -251,20 +340,22 @@ class HeadlessWebEngine(private val context: Context) : BrowserController {
 
     override suspend fun takeScreenshot(tabId: String?): ByteArray? {
         return withContext(Dispatchers.Main) {
-            val wv = ensureWebView()
+            val wv = try { ensureWebView() } catch (_: Throwable) { return@withContext null }
+            var bitmap: Bitmap? = null
             try {
-                val width = if (wv.width > 0) wv.width else VIRTUAL_WIDTH
-                val height = if (wv.height > 0) wv.height else VIRTUAL_HEIGHT
-                val bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+                val width = (if (wv.width > 0) wv.width else VIRTUAL_WIDTH).coerceIn(1, 1080)
+                val height = (if (wv.height > 0) wv.height else VIRTUAL_HEIGHT).coerceIn(1, 2280)
+                bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
                 val canvas = Canvas(bitmap)
                 wv.draw(canvas)
                 val stream = ByteArrayOutputStream()
-                bitmap.compress(Bitmap.CompressFormat.PNG, 90, stream)
-                bitmap.recycle()
+                bitmap.compress(Bitmap.CompressFormat.PNG, 85, stream)
                 stream.toByteArray()
-            } catch (e: Exception) {
+            } catch (e: Throwable) {
                 Log.e("HeadlessWebEngine", "Screenshot capture failed", e)
                 null
+            } finally {
+                try { bitmap?.recycle() } catch (_: Throwable) {}
             }
         }
     }
@@ -300,13 +391,16 @@ class HeadlessWebEngine(private val context: Context) : BrowserController {
         return true
     }
 
-    override suspend fun clearCookies(): Boolean {
+    override suspend fun clearCookies(): Boolean = try {
         val deferred = CompletableDeferred<Boolean>()
         CookieManager.getInstance().removeAllCookies { success ->
-            CookieManager.getInstance().flush()
+            try { CookieManager.getInstance().flush() } catch (_: Throwable) {}
             deferred.complete(success)
         }
-        return withTimeoutOrNull(3000) { deferred.await() } ?: true
+        withTimeoutOrNull(3000) { deferred.await() } ?: true
+    } catch (e: Throwable) {
+        Log.w("HeadlessWebEngine", "clearCookies failed", e)
+        false
     }
 
     override suspend fun goBack(tabId: String?): Boolean = withContext(Dispatchers.Main) {

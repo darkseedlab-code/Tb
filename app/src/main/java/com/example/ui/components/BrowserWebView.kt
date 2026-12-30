@@ -42,12 +42,14 @@ import java.io.ByteArrayInputStream
 fun BrowserWebView(
     tab: BrowserTab,
     viewModel: BrowserViewModel,
+    renderEpoch: Int = 0,
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
     val isFastMode by viewModel.isFastMode.collectAsStateWithLifecycle()
 
-    val webView = remember(tab.id) {
+    val webView = remember(tab.id, renderEpoch) {
+        var lastReportedProgress = -1
         WebView(context).apply {
             layoutParams = ViewGroup.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
@@ -101,11 +103,15 @@ fun BrowserWebView(
 
             webChromeClient = object : WebChromeClient() {
                 override fun onProgressChanged(view: WebView?, newProgress: Int) {
-                    viewModel.updateTabState(
-                        tabId = tab.id,
-                        progress = newProgress,
-                        isLoading = newProgress < 100
-                    )
+                    // Throttle intermediate progress updates to reduce Compose recomposition churn
+                    if (newProgress == 0 || newProgress == 100 || kotlin.math.abs(newProgress - lastReportedProgress) >= 5) {
+                        lastReportedProgress = newProgress
+                        viewModel.updateTabState(
+                            tabId = tab.id,
+                            progress = newProgress,
+                            isLoading = newProgress < 100
+                        )
+                    }
                 }
 
                 override fun onReceivedTitle(view: WebView?, title: String?) {
@@ -266,23 +272,37 @@ fun BrowserWebView(
                 }
             }
 
-            loadUrl(tab.url)
+            try {
+                loadUrl(tab.url)
+            } catch (e: Throwable) {
+                Log.e("BrowserWebView", "Initial loadUrl failed", e)
+            }
         }
     }
 
-    DisposableEffect(tab.id) {
+    DisposableEffect(tab.id, renderEpoch) {
         viewModel.registerWebView(tab.id, webView)
         onDispose {
-            viewModel.unregisterWebView(tab.id)
+            viewModel.unregisterWebView(tab.id, webView)
             try {
                 webView.stopLoading()
-            } catch (_: Exception) {}
+                (webView.parent as? ViewGroup)?.removeView(webView)
+                webView.removeJavascriptInterface("TermuxProxyBridge")
+                webView.webChromeClient = null
+                webView.webViewClient = WebViewClient()
+                webView.onPause()
+                webView.destroy()
+            } catch (e: Throwable) {
+                Log.w("BrowserWebView", "Error destroying WebView on dispose", e)
+            }
         }
     }
 
-    LaunchedEffect(isFastMode) {
-        webView.settings.loadsImagesAutomatically = !isFastMode
-        webView.settings.blockNetworkImage = isFastMode
+    LaunchedEffect(webView, isFastMode) {
+        try {
+            webView.settings.loadsImagesAutomatically = !isFastMode
+            webView.settings.blockNetworkImage = isFastMode
+        } catch (_: Throwable) {}
     }
 
     AndroidView(

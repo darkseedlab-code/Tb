@@ -70,6 +70,23 @@ object ServerManager : BrowserController {
         _serverStatus.value = _serverStatus.value.copy(isRunning = false)
     }
 
+    @Synchronized
+    fun releaseHeadless() {
+        try {
+            headlessEngine?.releaseWebView()
+        } catch (e: Throwable) {
+            Log.w(TAG, "Error releasing headless WebView", e)
+        }
+    }
+
+    fun trimMemory(level: Int) {
+        try {
+            headlessEngine?.trimMemory(level)
+        } catch (e: Throwable) {
+            Log.w(TAG, "Error trimming headless WebView memory", e)
+        }
+    }
+
     fun registerUiController(controller: BrowserController) {
         Log.d(TAG, "Registering active UI controller")
         uiController = controller
@@ -87,15 +104,18 @@ object ServerManager : BrowserController {
      * or to the Headless WebEngine (if app is in the background or command requests headless).
      */
     fun getEffectiveController(forceHeadless: Boolean = false): BrowserController {
-        if (forceHeadless || uiController == null) {
-            val engine = headlessEngine ?: appContext?.let {
-                val newEngine = HeadlessWebEngine(it)
-                headlessEngine = newEngine
-                newEngine
+        val ui = uiController
+        if (forceHeadless || ui == null) {
+            val engine = headlessEngine ?: synchronized(this) {
+                headlessEngine ?: appContext?.let {
+                    val newEngine = HeadlessWebEngine(it)
+                    headlessEngine = newEngine
+                    newEngine
+                }
             } ?: error("HeadlessWebEngine not initialized and no application context available")
             return engine
         }
-        return uiController!!
+        return ui
     }
 
     // --- BrowserController Delegation ---

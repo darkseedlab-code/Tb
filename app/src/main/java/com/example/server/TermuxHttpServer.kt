@@ -8,11 +8,16 @@ import com.example.util.CommandLogger
 import com.example.util.OutputFormatTransformer
 import com.example.util.SiteVirtualFsManager
 import com.example.util.WebsiteStructureExtractor
+import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.asContextElement
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
@@ -31,7 +36,11 @@ class TermuxHttpServer(
     private val onLog: (CommandLogItem) -> Unit = {},
     private val onStatusChange: (ServerStatus) -> Unit = {}
 ) {
-    private val scope = CoroutineScope(Dispatchers.IO + Job())
+    private val errorHandler = CoroutineExceptionHandler { _, throwable ->
+        Log.e("TermuxHttpServer", "Uncaught server coroutine error (isolated by SupervisorJob)", throwable)
+    }
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO + errorHandler)
+    private val clientSemaphore = Semaphore(24)
     private var serverJob: Job? = null
     private var serverSocket: ServerSocket? = null
     private var currentPort: Int = 8765
@@ -67,12 +76,16 @@ class TermuxHttpServer(
                 while (isActive && !socket.isClosed) {
                     try {
                         val client = socket.accept()
+                        try { client.tcpNoDelay = true } catch (_: Exception) {}
                         launch {
-                            handleClientSocket(client)
+                            clientSemaphore.withPermit {
+                                handleClientSocket(client)
+                            }
                         }
-                    } catch (e: Exception) {
+                    } catch (e: Throwable) {
                         if (socket.isClosed) break
                         Log.e("TermuxHttpServer", "Error accepting connection", e)
+                        kotlinx.coroutines.delay(50)
                     }
                 }
             } catch (e: Exception) {
@@ -184,6 +197,7 @@ class TermuxHttpServer(
             val queryParams = parseQueryParams(queryString)
             val requestedOutFmt = queryParams["out_fmt"] ?: queryParams["output"] ?: queryParams["format"]
             activeOutFmt.set(requestedOutFmt)
+            withContext(activeOutFmt.asContextElement(requestedOutFmt)) {
 
             // Route handler
             when {
@@ -1140,7 +1154,8 @@ class TermuxHttpServer(
                     isSuccess = false
                 }
             }
-        } catch (e: Exception) {
+            }
+        } catch (e: Throwable) {
             Log.e("TermuxHttpServer", "Error processing request", e)
             responseStatusCode = 500
             responseSummary = "Error: ${e.message}"

@@ -111,9 +111,20 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
     // Reference to current active WebView
     private val webViewReferences = mutableMapOf<String, WeakReference<WebView>>()
 
+    // Per-tab WebView recreation counter used after render process crash
+    private val _renderEpochs = MutableStateFlow<Map<String, Int>>(emptyMap())
+    val renderEpochs: StateFlow<Map<String, Int>> = _renderEpochs.asStateFlow()
+
+    private val renderCrashTimestamps = mutableMapOf<String, Long>()
+    private val renderCrashCounts = mutableMapOf<String, Int>()
+
     init {
         // Start the Termux HTTP server via ServerManager on default port 8765
-        ServerManager.start(getApplication(), 8765)
+        try {
+            ServerManager.start(getApplication(), 8765)
+        } catch (e: Throwable) {
+            android.util.Log.e("BrowserViewModel", "Failed to start ServerManager in init", e)
+        }
         ServerManager.registerUiController(this)
 
         // Bind BroadcastReceiver listener
@@ -127,10 +138,28 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
 
     override fun onCleared() {
         super.onCleared()
+        pendingLoadCompleters.values.forEach { it.complete(false) }
+        pendingLoadCompleters.clear()
+        webViewReferences.clear()
         // Unregister UI controller so ServerManager delegates to HeadlessWebEngine in background
         ServerManager.unregisterUiController(this)
         TermuxBroadcastReceiver.onBroadcastReceived = null
         TermuxBroadcastReceiver.logDispatcher = null
+    }
+
+    fun trimMemory(level: Int) {
+        try {
+            if (level >= android.content.ComponentCallbacks2.TRIM_MEMORY_BACKGROUND) {
+                val activeId = _activeTabId.value
+                webViewReferences.forEach { (id, ref) ->
+                    val wv = ref.get() ?: return@forEach
+                    try {
+                        if (id != activeId) wv.clearCache(false)
+                        wv.freeMemory()
+                    } catch (_: Throwable) {}
+                }
+            }
+        } catch (_: Throwable) {}
     }
 
     fun startServer(port: Int = 8765) {
@@ -168,10 +197,21 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
     fun handleRenderProcessGone(tabId: String) {
         viewModelScope.launch {
             unregisterWebView(tabId)
-            val tab = _tabs.value.find { it.id == tabId }
-            val currentUrl = tab?.url ?: "https://www.google.com"
+            val now = System.currentTimeMillis()
+            val lastTs = renderCrashTimestamps[tabId] ?: 0L
+            val count = if (now - lastTs < 15_000L) (renderCrashCounts[tabId] ?: 0) + 1 else 1
+            renderCrashTimestamps[tabId] = now
+            renderCrashCounts[tabId] = count
+
             updateTabState(tabId, isLoading = false, progress = 0)
-            openUrl(currentUrl, tabId)
+            // Recreate WebView with a fresh epoch key
+            _renderEpochs.update { it + (tabId to ((it[tabId] ?: 0) + 1)) }
+
+            if (count > 2) {
+                // Break infinite crash loops by falling back to a lightweight blank page
+                android.util.Log.w("BrowserViewModel", "Tab $tabId crashed $count times in 15s; loading safe home page")
+                updateTabState(tabId, url = "about:blank", title = "Tab Recovered", isLoading = false, progress = 0)
+            }
         }
     }
 
@@ -219,8 +259,10 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         webViewReferences[tabId] = WeakReference(webView)
     }
 
-    fun unregisterWebView(tabId: String) {
-        webViewReferences.remove(tabId)
+    fun unregisterWebView(tabId: String, expected: WebView? = null) {
+        if (expected == null || webViewReferences[tabId]?.get() === expected) {
+            webViewReferences.remove(tabId)
+        }
     }
 
     private fun getActiveWebView(): WebView? {
@@ -241,6 +283,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         if (isLoading == false || (progress != null && progress >= 100)) {
             pendingLoadCompleters.remove(tabId)?.complete(true)
         }
+        var historyToAdd: Pair<String, String>? = null
         _tabs.update { list ->
             list.map { tab ->
                 if (tab.id == tabId) {
@@ -254,7 +297,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                         favicon = favicon ?: tab.favicon
                     )
                     if (url != null && url != tab.url && !url.startsWith("about:")) {
-                        addHistory(updated.title, url)
+                        historyToAdd = updated.title to url
                     }
                     updated
                 } else {
@@ -262,6 +305,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                 }
             }
         }
+        historyToAdd?.let { (hTitle, hUrl) -> addHistory(hTitle, hUrl) }
     }
 
     private fun addHistory(title: String, url: String) {
@@ -298,9 +342,16 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
 
         updateTabState(targetId, url = formattedUrl, isLoading = true, progress = 10)
         if (webView != null) {
-            webView.resumeTimers()
-            webView.setNetworkAvailable(true)
-            webView.loadUrl(formattedUrl)
+            try {
+                webView.resumeTimers()
+                webView.setNetworkAvailable(true)
+                webView.loadUrl(formattedUrl)
+            } catch (e: Throwable) {
+                android.util.Log.w("BrowserViewModel", "openUrl failed on WebView", e)
+                pendingLoadCompleters.remove(targetId)?.complete(false)
+                updateTabState(targetId, isLoading = false)
+                return@withContext false
+            }
         }
 
         if (completer != null) {
@@ -339,9 +390,16 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
 
         updateTabState(targetId, isLoading = true, progress = 10)
         if (webView != null) {
-            webView.resumeTimers()
-            webView.setNetworkAvailable(true)
-            webView.reload()
+            try {
+                webView.resumeTimers()
+                webView.setNetworkAvailable(true)
+                webView.reload()
+            } catch (e: Throwable) {
+                android.util.Log.w("BrowserViewModel", "reload failed on WebView", e)
+                pendingLoadCompleters.remove(targetId)?.complete(false)
+                updateTabState(targetId, isLoading = false)
+                return@withContext false
+            }
         }
 
         if (completer != null) {
@@ -354,7 +412,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
     override suspend fun stopLoading(tabId: String?): Boolean = withContext(Dispatchers.Main) {
         val targetId = tabId ?: _activeTabId.value
         val webView = webViewReferences[targetId]?.get() ?: getActiveWebView()
-        webView?.stopLoading()
+        try { webView?.stopLoading() } catch (_: Throwable) {}
         updateTabState(targetId, isLoading = false)
         true
     }
@@ -365,10 +423,14 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
             ?: return@withContext "{\"error\": \"WebView not available\"}"
 
         val deferred = CompletableDeferred<String>()
-        webView.evaluateJavascript(script) { result ->
-            deferred.complete(result ?: "null")
+        try {
+            webView.evaluateJavascript(script) { result ->
+                deferred.complete(result ?: "null")
+            }
+        } catch (e: Throwable) {
+            return@withContext "{\"error\": \"${e.message?.replace("\"", "'")}\"}"
         }
-        deferred.await()
+        withTimeoutOrNull(15000) { deferred.await() } ?: "timeout"
     }
 
     override suspend fun getPageSource(tabId: String?): String = withContext(Dispatchers.Main) {
@@ -409,62 +471,89 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         val targetId = tabId ?: _activeTabId.value
         val webView = webViewReferences[targetId]?.get() ?: getActiveWebView() ?: return@withContext null
 
-        val w = webView.width.coerceAtLeast(1)
-        val h = webView.height.coerceAtLeast(1)
-        val bitmap = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
-        val canvas = Canvas(bitmap)
-        webView.draw(canvas)
+        var bitmap: Bitmap? = null
+        try {
+            val rawW = webView.width.coerceAtLeast(1)
+            val rawH = webView.height.coerceAtLeast(1)
+            val maxW = 1080
+            val scale = if (rawW > maxW) maxW.toFloat() / rawW.toFloat() else 1f
+            val w = (rawW * scale).toInt().coerceAtLeast(1)
+            val h = (rawH * scale).toInt().coerceAtLeast(1)
+            bitmap = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+            val canvas = Canvas(bitmap)
+            if (scale < 1f) canvas.scale(scale, scale)
+            webView.draw(canvas)
 
-        val stream = ByteArrayOutputStream()
-        bitmap.compress(Bitmap.CompressFormat.PNG, 100, stream)
-        bitmap.recycle()
-        stream.toByteArray()
+            val stream = ByteArrayOutputStream()
+            bitmap.compress(Bitmap.CompressFormat.PNG, 90, stream)
+            stream.toByteArray()
+        } catch (e: Throwable) {
+            android.util.Log.e("BrowserViewModel", "Screenshot capture failed", e)
+            null
+        } finally {
+            try { bitmap?.recycle() } catch (_: Throwable) {}
+        }
     }
 
     override suspend fun getCookies(url: String?): String = withContext(Dispatchers.IO) {
-        val currentUrl = url ?: _tabs.value.find { it.id == _activeTabId.value }?.url ?: "https://www.google.com"
-        val normalized = if (currentUrl.startsWith("http://", ignoreCase = true) || currentUrl.startsWith("https://", ignoreCase = true)) {
-            currentUrl
-        } else {
-            "https://$currentUrl"
-        }
-        var cookies = CookieManager.getInstance().getCookie(normalized) ?: ""
-        if (cookies.isBlank()) {
-            val uri = try { java.net.URI(normalized) } catch (_: Exception) { null }
-            val host = uri?.host ?: ""
-            if (host.startsWith("www.")) {
-                cookies = CookieManager.getInstance().getCookie(normalized.replace("www.", "")) ?: ""
-            } else if (host.isNotEmpty()) {
-                cookies = CookieManager.getInstance().getCookie(normalized.replace(host, "www.$host")) ?: ""
+        try {
+            val currentUrl = url ?: _tabs.value.find { it.id == _activeTabId.value }?.url ?: "https://www.google.com"
+            val normalized = if (currentUrl.startsWith("http://", ignoreCase = true) || currentUrl.startsWith("https://", ignoreCase = true)) {
+                currentUrl
+            } else {
+                "https://$currentUrl"
             }
+            var cookies = CookieManager.getInstance().getCookie(normalized) ?: ""
+            if (cookies.isBlank()) {
+                val uri = try { java.net.URI(normalized) } catch (_: Exception) { null }
+                val host = uri?.host ?: ""
+                if (host.startsWith("www.")) {
+                    cookies = CookieManager.getInstance().getCookie(normalized.replace("www.", "")) ?: ""
+                } else if (host.isNotEmpty()) {
+                    cookies = CookieManager.getInstance().getCookie(normalized.replace(host, "www.$host")) ?: ""
+                }
+            }
+            cookies
+        } catch (e: Throwable) {
+            android.util.Log.w("BrowserViewModel", "getCookies failed", e)
+            ""
         }
-        cookies
     }
 
     override suspend fun setCookie(url: String, cookieValue: String): Boolean = withContext(Dispatchers.Main) {
-        val currentUrl = if (url.startsWith("http://") || url.startsWith("https://")) {
-            url
-        } else {
-            "https://$url"
+        try {
+            val currentUrl = if (url.startsWith("http://") || url.startsWith("https://")) {
+                url
+            } else {
+                "https://$url"
+            }
+            val cookieManager = CookieManager.getInstance()
+            cookieManager.setAcceptCookie(true)
+            val deferred = CompletableDeferred<Boolean>()
+            cookieManager.setCookie(currentUrl, cookieValue) { success ->
+                try { cookieManager.flush() } catch (_: Throwable) {}
+                deferred.complete(success)
+            }
+            withTimeoutOrNull(3000) { deferred.await() } ?: true
+        } catch (e: Throwable) {
+            android.util.Log.w("BrowserViewModel", "setCookie failed", e)
+            false
         }
-        val cookieManager = CookieManager.getInstance()
-        cookieManager.setAcceptCookie(true)
-        val deferred = CompletableDeferred<Boolean>()
-        cookieManager.setCookie(currentUrl, cookieValue) { success ->
-            cookieManager.flush()
-            deferred.complete(success)
-        }
-        deferred.await()
     }
 
     override suspend fun clearCookies(): Boolean = withContext(Dispatchers.Main) {
-        val cookieManager = CookieManager.getInstance()
-        val deferred = CompletableDeferred<Boolean>()
-        cookieManager.removeAllCookies { success ->
-            cookieManager.flush()
-            deferred.complete(success)
+        try {
+            val cookieManager = CookieManager.getInstance()
+            val deferred = CompletableDeferred<Boolean>()
+            cookieManager.removeAllCookies { success ->
+                try { cookieManager.flush() } catch (_: Throwable) {}
+                deferred.complete(success)
+            }
+            withTimeoutOrNull(3000) { deferred.await() } ?: true
+        } catch (e: Throwable) {
+            android.util.Log.w("BrowserViewModel", "clearCookies failed", e)
+            false
         }
-        deferred.await()
     }
 
     override suspend fun createTab(url: String?): String = withContext(Dispatchers.Main) {
@@ -507,6 +596,10 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         if (_activeTabId.value == tabId) {
             _activeTabId.value = remaining.last().id
         }
+        pendingLoadCompleters.remove(tabId)?.complete(false)
+        renderCrashTimestamps.remove(tabId)
+        renderCrashCounts.remove(tabId)
+        _renderEpochs.update { it - tabId }
         unregisterWebView(tabId)
         true
     }

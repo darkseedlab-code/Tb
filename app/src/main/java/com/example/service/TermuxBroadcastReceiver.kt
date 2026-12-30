@@ -6,9 +6,12 @@ import android.content.Intent
 import android.util.Log
 import com.example.model.CommandLogItem
 import com.example.server.ServerManager
+import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 
 /**
  * BroadcastReceiver for Termux automation commands sent via `am broadcast`.
@@ -18,12 +21,14 @@ import kotlinx.coroutines.launch
 class TermuxBroadcastReceiver : BroadcastReceiver() {
 
     companion object {
+        private const val TAG = "TermuxReceiver"
         var onBroadcastReceived: ((Intent) -> Unit)? = null
         var logDispatcher: ((CommandLogItem) -> Unit)? = null
     }
 
     override fun onReceive(context: Context, intent: Intent) {
-        if (intent.action == "com.aistudio.termuxbrowser.CMD") {
+        if (intent.action != "com.aistudio.termuxbrowser.CMD") return
+        try {
             val cmd = intent.getStringExtra("cmd") ?: intent.getStringExtra("action") ?: "open"
             val url = intent.getStringExtra("url")
             val script = intent.getStringExtra("script") ?: intent.getStringExtra("js")
@@ -32,7 +37,7 @@ class TermuxBroadcastReceiver : BroadcastReceiver() {
             val y = intent.getIntExtra("y", 500)
             val dir = intent.getStringExtra("dir") ?: intent.getStringExtra("direction")
 
-            Log.d("TermuxReceiver", "Received am broadcast: cmd=$cmd url=$url")
+            Log.d(TAG, "Received am broadcast: cmd=$cmd url=$url")
 
             val logItem = CommandLogItem(
                 method = "AM-BROADCAST",
@@ -58,17 +63,25 @@ class TermuxBroadcastReceiver : BroadcastReceiver() {
             }
 
             // If UI is attached, forward to UI listener
-            if (onBroadcastReceived != null) {
-                onBroadcastReceived?.invoke(intent)
-            } else {
-                // Background execution on Headless WebEngine without opening UI
-                ServerManager.start(context.applicationContext, 8765)
-                val engine = ServerManager.headlessEngine
-                if (engine != null) {
-                    CoroutineScope(Dispatchers.Main).launch {
+            val uiListener = onBroadcastReceived
+            if (uiListener != null) {
+                uiListener.invoke(intent)
+                return
+            }
+
+            // Background execution on Headless WebEngine without opening UI
+            ServerManager.start(context.applicationContext, 8765)
+            val engine = ServerManager.headlessEngine ?: return
+            val pendingResult = goAsync()
+            val errorHandler = CoroutineExceptionHandler { _, throwable ->
+                Log.e(TAG, "Broadcast background command failed: $cmd", throwable)
+            }
+            CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate + errorHandler).launch {
+                try {
+                    withTimeoutOrNull(8000L) {
                         when (cmd.lowercase()) {
                             "open", "headless_open" -> {
-                                if (!url.isNullOrBlank()) engine.openUrl(url)
+                                if (!url.isNullOrBlank()) engine.openUrl(url, waitForLoad = false)
                             }
                             "scroll", "headless_scroll" -> {
                                 val scrollY = when (dir?.lowercase()) {
@@ -89,14 +102,22 @@ class TermuxBroadcastReceiver : BroadcastReceiver() {
                             "eval", "js", "headless_eval" -> {
                                 if (!script.isNullOrBlank()) engine.executeJs(script)
                             }
-                            "reload" -> engine.reload()
+                            "reload" -> engine.reload(waitForLoad = false)
                             "back" -> engine.goBack()
                             "forward" -> engine.goForward()
                             "clear_cookies" -> engine.clearCookies()
                         }
                     }
+                } catch (e: Throwable) {
+                    Log.e(TAG, "Error handling broadcast command '$cmd'", e)
+                } finally {
+                    try {
+                        pendingResult.finish()
+                    } catch (_: Exception) {}
                 }
             }
+        } catch (e: Throwable) {
+            Log.e(TAG, "Fatal error in TermuxBroadcastReceiver.onReceive", e)
         }
     }
 }

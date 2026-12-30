@@ -39,8 +39,11 @@ object GroqAgentManager {
     )
     private val GEMINI_FALLBACK_PRIORITY = listOf(
         "gemini-4-hydrogen",
+        "gemini-2.5-flash",
+        "gemini-3.8-flash",
         "gemini-3.5-flash-lite",
-        "gemini-3.8-flash"
+        "gemini-2.5-flash-lite",
+        "gemini-2.0-flash"
     )
     private val NON_CHAT_MODEL_HINTS = listOf(
         "whisper", "tts", "playai", "guard", "safeguard", "embed", "rerank", "orpheus",
@@ -75,9 +78,12 @@ object GroqAgentManager {
     private val clearRespAdapter = moshi.adapter(ClearPayload::class.java).indent("  ")
 
     private val httpClient: OkHttpClient = OkHttpClient.Builder()
-        .connectTimeout(15, TimeUnit.SECONDS)
-        .readTimeout(60, TimeUnit.SECONDS)
+        .connectTimeout(20, TimeUnit.SECONDS)
+        .readTimeout(75, TimeUnit.SECONDS)
         .writeTimeout(30, TimeUnit.SECONDS)
+        .callTimeout(105, TimeUnit.SECONDS)
+        .pingInterval(20, TimeUnit.SECONDS)
+        .retryOnConnectionFailure(true)
         .build()
 
     private val AGENT_META_SUBS = setOf("-a", "--agent", "agent", "ask")
@@ -703,29 +709,56 @@ object GroqAgentManager {
                     .url("${effBase.trimEnd('/')}/chat/completions")
                     .addHeader("Authorization", "Bearer $apiKey")
                     .addHeader("Content-Type", "application/json")
+                    .addHeader("Accept", "application/json")
+                    .addHeader("User-Agent", "tbrowser-agent/8.5.0")
                     .post(bodyJson.toRequestBody("application/json; charset=utf-8".toMediaType()))
                     .build()
 
-                val pair = httpClient.newCall(req).execute().use { resp ->
-                    resp.code to resp.body?.string().orEmpty()
+                var code = 0
+                var ioErr: java.io.IOException? = null
+                var retryAfterHeader: String? = null
+                for (netTry in 0 until 4) {
+                    ioErr = null
+                    try {
+                        httpClient.newCall(req).execute().use { resp ->
+                            code = resp.code
+                            retryAfterHeader = resp.header("Retry-After")
+                            rawBody = resp.body?.string().orEmpty()
+                        }
+                        if (code in 200..299) break
+                        if (code == 429 && netTry < 2) {
+                            val waitMs = ((retryAfterHeader?.toDoubleOrNull()?.coerceIn(1.0, 15.0) ?: 2.5) * 1000.0).toLong()
+                            kotlinx.coroutines.delay(waitMs + (150L..600L).random())
+                            continue
+                        }
+                        if (code in listOf(408, 500, 502, 503, 504) && netTry < 2) {
+                            kotlinx.coroutines.delay(1200L * (netTry + 1) + (150L..500L).random())
+                            continue
+                        }
+                        break
+                    } catch (e: java.io.IOException) {
+                        ioErr = e
+                        if (netTry < 3) {
+                            kotlinx.coroutines.delay(1000L * (netTry + 1) + (150L..550L).random())
+                            continue
+                        }
+                    }
                 }
-                val code = pair.first
-                rawBody = pair.second
+                if (ioErr != null) {
+                    lastError = "$providerLabel connection error after retries: ${ioErr.message ?: ioErr.javaClass.simpleName}"
+                    break
+                }
                 if (code in 200..299) {
                     succeeded = true
                     break
                 }
                 lastError = "$providerLabel HTTP $code: ${rawBody.take(300)}"
                 val isModelMissing = code == 404 || rawBody.contains("model_not_found")
-                val isOverloaded = code == 503 || code == 504 || rawBody.contains("UNAVAILABLE") || rawBody.contains("high demand", ignoreCase = true)
+                val isOverloaded = code in listOf(429, 500, 502, 503, 504) || rawBody.contains("UNAVAILABLE") || rawBody.contains("high demand", ignoreCase = true)
                 if ((isModelMissing || isOverloaded) && modelsToTry.size < 3) {
                     val priority = if (isGemini) GEMINI_FALLBACK_PRIORITY else MODEL_FALLBACK_PRIORITY
-                    val fallback = if (isOverloaded) {
-                        priority.firstOrNull { it !in triedModels }
-                            ?: pickFallbackModel(fetchAvailableModels(effBase, apiKey), triedModels, effProvider)
-                    } else {
-                        pickFallbackModel(fetchAvailableModels(effBase, apiKey), triedModels, effProvider)
-                    }
+                    val fallback = pickFallbackModel(fetchAvailableModels(effBase, apiKey), triedModels, effProvider)
+                        ?: if (isOverloaded) priority.firstOrNull { it !in triedModels } else null
                     if (fallback != null && fallback !in triedModels) {
                         modelsToTry.add(fallback)
                         attempt++

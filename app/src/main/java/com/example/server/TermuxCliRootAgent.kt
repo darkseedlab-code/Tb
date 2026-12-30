@@ -226,7 +226,7 @@ _tb_run_root_agent() {
     TB_RA_REPL="${d}_ra_repl" \
     TB_RA_BLOCKED_PORT="${d}{PORT:-8765}" \
     python3 -c 'import os; exec(compile(os.fdopen(3, "r", encoding="utf-8").read(), "<tbrowser-root-agent>", "exec"))' 3<<'TBROOTAGENTPY'
-import datetime, difflib, fnmatch, http.client, json, os, re, shutil, signal, socket, ssl, subprocess, sys, time, urllib.error, urllib.parse, urllib.request
+import contextlib, datetime, difflib, fnmatch, gzip, http.client, json, os, random, re, shutil, signal, socket, ssl, subprocess, sys, threading, time, urllib.error, urllib.parse, urllib.request
 
 NO_COLOR = os.environ.get("NO_COLOR", "") == "1"
 
@@ -793,26 +793,69 @@ def parse_retry_wait(err_text, headers=None):
         return max(1.5, min(25.0, val + 1.0))
     return 6.0
 
+_IPV4_LOCK = threading.Lock()
+
+@contextlib.contextmanager
+def _maybe_ipv4(enabled):
+    if not enabled:
+        yield
+        return
+    with _IPV4_LOCK:
+        orig = socket.getaddrinfo
+        def _v4_getaddrinfo(host, port, family=0, type=0, proto=0, flags=0):
+            return orig(host, port, socket.AF_INET, type, proto, flags)
+        socket.getaddrinfo = _v4_getaddrinfo
+        try:
+            yield
+        finally:
+            socket.getaddrinfo = orig
+
+def _read_http_body(resp):
+    raw = resp.read()
+    enc = ""
+    try:
+        enc = (resp.headers.get("Content-Encoding") or "").lower()
+    except Exception:
+        pass
+    if "gzip" in enc or raw[:2] == b"\x1f\x8b":
+        try:
+            raw = gzip.decompress(raw)
+        except Exception:
+            pass
+    return raw.decode("utf-8", errors="replace")
+
+def _jitter(base):
+    return max(0.5, base + random.uniform(0.15, 0.75))
+
 def fetch_available_models(api_base, api_key):
     url = api_base.rstrip("/") + "/models"
-    req = urllib.request.Request(
-        url,
-        headers={"Authorization": f"Bearer {api_key}", "User-Agent": "opencode-root-agent/8.0"},
-        method="GET",
-    )
-    try:
-        with urllib.request.urlopen(req, timeout=20) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
-        out = []
-        for m in data.get("data", []):
-            mid = (m.get("id") or "").strip()
-            if mid.startswith("models/"):
-                mid = mid[len("models/"):]
-            if mid:
-                out.append(mid)
-        return out
-    except Exception:
-        return []
+    for attempt in range(2):
+        req = urllib.request.Request(
+            url,
+            headers={
+                "Authorization": f"Bearer {api_key}",
+                "Accept-Encoding": "gzip, identity",
+                "Connection": "close",
+                "User-Agent": "opencode-root-agent/8.5.0",
+            },
+            method="GET",
+        )
+        try:
+            with _maybe_ipv4(attempt == 1):
+                with urllib.request.urlopen(req, timeout=20) as resp:
+                    data = json.loads(_read_http_body(resp))
+            out = []
+            for m in data.get("data", []):
+                mid = (m.get("id") or "").strip()
+                if mid.startswith("models/"):
+                    mid = mid[len("models/"):]
+                if mid:
+                    out.append(mid)
+            return out
+        except Exception:
+            if attempt == 0:
+                time.sleep(0.8)
+    return []
 
 def pick_fallback_model(models, failed_model, provider):
     chat = [m for m in models if m != failed_model and not any(h in m.lower() for h in NON_CHAT_HINTS)]
@@ -826,13 +869,24 @@ def pick_fallback_model(models, failed_model, provider):
 
 def _short_net_err(exc):
     s = str(exc)
-    if isinstance(exc, (socket.timeout, TimeoutError)) or "timed out" in s.lower():
+    low = s.lower()
+    if isinstance(exc, json.JSONDecodeError) or "expecting value" in low or "unterminated" in low:
+        return "incomplete/corrupt JSON"
+    if isinstance(exc, http.client.IncompleteRead) or "incompleteread" in low:
+        return "incomplete response stream"
+    if isinstance(exc, (socket.timeout, TimeoutError)) or "timed out" in low:
         return "timed out"
-    if isinstance(exc, http.client.RemoteDisconnected) or "remotedisconnected" in s.lower():
+    if isinstance(exc, socket.gaierror) or "no address associated" in low or "name or service not known" in low or "temporary failure in name resolution" in low:
+        return "DNS lookup failed"
+    if isinstance(exc, http.client.RemoteDisconnected) or "remotedisconnected" in low:
         return "server closed connection"
-    if isinstance(exc, ConnectionResetError) or "reset by peer" in s.lower():
+    if isinstance(exc, ConnectionResetError) or "reset by peer" in low:
         return "connection reset"
-    if isinstance(exc, ssl.SSLError):
+    if isinstance(exc, ConnectionAbortedError) or "connection abort" in low:
+        return "connection aborted"
+    if "network is unreachable" in low or "errno 101" in low:
+        return "network unreachable"
+    if isinstance(exc, ssl.SSLError) or "ssl" in low or "tls" in low:
         return "TLS/SSL glitch"
     return s[:90] or type(exc).__name__
 
@@ -950,26 +1004,40 @@ def call_llm(api_base, api_key, model, messages, provider, tool_choice="auto"):
         "temperature": 0.2,
     }
     body_bytes = json.dumps(payload).encode("utf-8")
-    net_waits = [1.5, 3.0, 5.5, 8.5]
-    for attempt in range(5):
+    net_waits = [1.2, 2.5, 4.5, 7.5, 11.0]
+    timeouts = [60, 75, 95, 115, 130, 130]
+    empty_retried = False
+    use_ipv4 = False
+    max_attempts = len(net_waits) + 1
+    for attempt in range(max_attempts):
         req = urllib.request.Request(
             url,
             data=body_bytes,
             headers={
                 "Authorization": f"Bearer {api_key}",
                 "Content-Type": "application/json",
+                "Accept": "application/json",
+                "Accept-Encoding": "gzip, identity",
                 "Connection": "close",
                 "User-Agent": "opencode-root-agent/8.5.0",
             },
             method="POST",
         )
+        t_out = timeouts[min(attempt, len(timeouts) - 1)]
         try:
-            with urllib.request.urlopen(req, timeout=75) as resp:
-                return json.loads(resp.read().decode("utf-8"))
+            with _maybe_ipv4(use_ipv4):
+                with urllib.request.urlopen(req, timeout=t_out) as resp:
+                    parsed = json.loads(_read_http_body(resp))
+            if not (parsed.get("choices") or []) and not empty_retried:
+                empty_retried = True
+                print(white(f"  [i] {label} returned empty response — quick retry..."), flush=True)
+                time.sleep(_jitter(1.0))
+                continue
+            return parsed
         except urllib.error.HTTPError as e:
             err_body = ""
             try:
-                err_body = e.read().decode("utf-8", errors="replace")[:450]
+                err_body = _read_http_body(e)[:450]
             except Exception:
                 pass
             if e.code == 400 and tool_choice != "auto" and ("tool_choice" in err_body.lower() or "required" in err_body.lower()):
@@ -977,20 +1045,31 @@ def call_llm(api_base, api_key, model, messages, provider, tool_choice="auto"):
             if e.code == 400 and "model turn" in err_body.lower() and attempt == 0:
                 fixed = list(safe_messages) + [{"role": "user", "content": "Respond clearly to the user request now."}]
                 return call_llm(api_base, api_key, model, fixed, provider, tool_choice="auto")
-            if e.code == 429 and attempt < 3:
-                wait_s = parse_retry_wait(err_body, e.headers)
-                print(white(f"  [i] {label} 429 rate limit — waiting {wait_s:.1f}s & retrying ({attempt + 1}/3)..."), flush=True)
+            if e.code == 429 and attempt < 4:
+                wait_s = _jitter(parse_retry_wait(err_body, e.headers))
+                print(white(f"  [i] {label} 429 rate limit — waiting {wait_s:.1f}s & retrying ({attempt + 1}/4)..."), flush=True)
                 time.sleep(wait_s)
                 continue
-            if e.code in (500, 502, 503, 504) and attempt < 1:
-                print(white(f"  [i] {label} HTTP {e.code} hiccup — quick retry in 1.5s..."), flush=True)
+            if e.code in (503, 504) and attempt < 1:
+                print(white(f"  [i] {label} HTTP {e.code} busy — quick retry in 1.5s..."), flush=True)
                 time.sleep(1.5)
                 continue
+            if e.code in (408, 500, 502) and attempt < 3:
+                wait_s = _jitter(1.4 * (1.7 ** attempt))
+                print(white(f"  [i] {label} HTTP {e.code} hiccup — retrying in {wait_s:.1f}s ({attempt + 1}/3)..."), flush=True)
+                time.sleep(wait_s)
+                continue
             raise RuntimeError(f"{label} API HTTP {e.code}: {err_body}")
-        except (urllib.error.URLError, TimeoutError, socket.timeout, ConnectionError, BrokenPipeError, ssl.SSLError, http.client.HTTPException) as e:
+        except (urllib.error.URLError, TimeoutError, socket.timeout, ConnectionError, BrokenPipeError, ssl.SSLError, http.client.HTTPException, OSError, json.JSONDecodeError) as e:
             if attempt < len(net_waits):
-                w = net_waits[attempt]
-                print(white(f"  [i] {label} connection glitch ({_short_net_err(e)}) — retrying in {w:.1f}s ({attempt + 1}/{len(net_waits)})..."), flush=True)
+                w = _jitter(net_waits[attempt])
+                err_lbl = _short_net_err(e)
+                # Flip to IPv4-only on retry #2+ to bypass broken mobile carrier IPv6 routes on Termux
+                if not use_ipv4 and attempt >= 1 and any(k in err_lbl for k in ("timed out", "DNS", "unreachable", "reset", "aborted", "closed")):
+                    use_ipv4 = True
+                    print(white(f"  [i] {label} connection glitch ({err_lbl}) — retrying over IPv4 in {w:.1f}s ({attempt + 1}/{len(net_waits)})..."), flush=True)
+                else:
+                    print(white(f"  [i] {label} connection glitch ({err_lbl}) — retrying in {w:.1f}s ({attempt + 1}/{len(net_waits)})..."), flush=True)
                 time.sleep(w)
                 continue
             raise RuntimeError(f"{label} network error after retries: {_short_net_err(e)}")
@@ -1549,7 +1628,7 @@ def run_turn(st, prompt):
                 is_missing = ("HTTP 404" in err_s or "model_not_found" in err_s)
                 is_overload = ("HTTP 500" in err_s or "HTTP 502" in err_s or "HTTP 503" in err_s or "HTTP 504" in err_s or "UNAVAILABLE" in err_s or "high demand" in err_s.lower())
                 is_rate = ("HTTP 429" in err_s or "rate_limit" in err_s.lower())
-                is_net = ("network error" in err_s.lower() or "connection" in err_s.lower() or "timed out" in err_s.lower())
+                is_net = ("network error" in err_s.lower() or "connection" in err_s.lower() or "timed out" in err_s.lower() or "dns lookup" in err_s.lower() or "incomplete" in err_s.lower() or "json" in err_s.lower())
                 if is_missing or is_overload:
                     if is_missing:
                         missing_keys.add((st.provider, st.model))
@@ -1568,11 +1647,13 @@ def run_turn(st, prompt):
                         overloaded_keys.clear()
                         print(yellow(f"  [i] Provider '{old_label}' had error ({err_s[:60]}) — auto-failover to {st.provider}/{st.model}!"), flush=True)
                         continue
-                if is_overload and overloaded_keys and _fb_try < 6:
-                    # Cooldown retry once before giving up if provider models are transiently saturated
+                if (is_overload or is_net) and _fb_try < 6:
+                    # Cooldown retry before giving up if provider/network transiently hiccuped
                     overloaded_keys.clear()
-                    print(white("  [i] All models briefly busy — waiting 2.5s & retrying..."), flush=True)
-                    time.sleep(2.5)
+                    wait_c = _jitter(3.0 if is_net else 2.5)
+                    why_c = "Network blip" if is_net else "All models briefly busy"
+                    print(white(f"  [i] {why_c} — cooling down {wait_c:.1f}s & retrying..."), flush=True)
+                    time.sleep(wait_c)
                     continue
                 print(red_bold(f"[!] {err_s}"), file=sys.stderr)
                 if executed_digest:

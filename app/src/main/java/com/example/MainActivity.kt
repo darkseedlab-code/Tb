@@ -27,6 +27,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -61,7 +62,9 @@ class MainActivity : ComponentActivity() {
         enableEdgeToEdge()
 
         // Start background service so server and headless engine remain active even when app UI is closed
-        TermuxBrowserService.start(this)
+        try {
+            TermuxBrowserService.start(this)
+        } catch (_: Throwable) {}
 
         // Handle URL passed via Intent (e.g. from Termux `termux-open-url` or `am start -a android.intent.action.VIEW`)
         handleIncomingIntent(intent)
@@ -99,6 +102,12 @@ class MainActivity : ComponentActivity() {
             }
         }
     }
+
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        viewModel.trimMemory(level)
+        com.example.server.ServerManager.trimMemory(level)
+    }
 }
 
 @Composable
@@ -125,8 +134,10 @@ fun MainBrowserScreen(
     val isOverlayVisible by viewModel.isOverlayVisible.collectAsStateWithLifecycle()
     val isOverlayExpanded by viewModel.isOverlayExpanded.collectAsStateWithLifecycle()
     val pendingIntercepts by com.example.util.ResponseInterceptorManager.pendingIntercepts.collectAsStateWithLifecycle()
+    val renderEpochs by viewModel.renderEpochs.collectAsStateWithLifecycle()
 
     val activeTab = tabs.find { it.id == activeTabId } ?: tabs.firstOrNull() ?: BrowserTab()
+    val activeRenderEpoch = renderEpochs[activeTab.id] ?: 0
 
     // Proper Android BackHandler:
     // 1. Close sheets if open
@@ -191,12 +202,15 @@ fun MainBrowserScreen(
                 .fillMaxSize()
                 .padding(innerPadding)
         ) {
-            // Active Tab WebView
-            BrowserWebView(
-                tab = activeTab,
-                viewModel = viewModel,
-                modifier = Modifier.fillMaxSize()
-            )
+            // Active Tab WebView (keyed by tab ID + renderEpoch so tab switches and crash recovery mount cleanly)
+            key(activeTab.id, activeRenderEpoch) {
+                BrowserWebView(
+                    tab = activeTab,
+                    viewModel = viewModel,
+                    renderEpoch = activeRenderEpoch,
+                    modifier = Modifier.fillMaxSize()
+                )
+            }
 
             // On-Screen Live Debug Overlay for Termux commands
             if (isOverlayVisible) {
