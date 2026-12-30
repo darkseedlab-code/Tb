@@ -59,15 +59,14 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        enableEdgeToEdge()
-
-        // Start background service so server and headless engine remain active even when app UI is closed
         try {
-            TermuxBrowserService.start(this)
+            enableEdgeToEdge()
         } catch (_: Throwable) {}
 
         // Handle URL passed via Intent (e.g. from Termux `termux-open-url` or `am start -a android.intent.action.VIEW`)
-        handleIncomingIntent(intent)
+        try {
+            handleIncomingIntent(intent)
+        } catch (_: Throwable) {}
 
         setContent {
             MyApplicationTheme {
@@ -85,6 +84,13 @@ class MainActivity : ComponentActivity() {
                     }
                 )
             }
+        }
+
+        // Start background service once UI window is attached so Android 12–16 treats launch as foreground
+        window?.decorView?.post {
+            try {
+                TermuxBrowserService.start(applicationContext)
+            } catch (_: Throwable) {}
         }
     }
 
@@ -105,8 +111,10 @@ class MainActivity : ComponentActivity() {
 
     override fun onTrimMemory(level: Int) {
         super.onTrimMemory(level)
-        viewModel.trimMemory(level)
-        com.example.server.ServerManager.trimMemory(level)
+        try {
+            viewModel.trimMemory(level)
+            com.example.server.ServerManager.trimMemory(level)
+        } catch (_: Throwable) {}
     }
 }
 

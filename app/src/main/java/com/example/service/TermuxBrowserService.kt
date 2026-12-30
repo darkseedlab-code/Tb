@@ -40,15 +40,15 @@ class TermuxBrowserService : Service() {
             }
             try {
                 ContextCompat.startForegroundService(context, intent)
-            } catch (e: Exception) {
+            } catch (e: Throwable) {
                 Log.w(TAG, "startForegroundService rejected, trying startService fallback", e)
                 try {
                     context.startService(intent)
-                } catch (e2: Exception) {
+                } catch (e2: Throwable) {
                     Log.w(TAG, "startService also blocked by OS background policy; starting in-process server only", e2)
                     try {
                         ServerManager.start(context.applicationContext, 8765)
-                    } catch (e3: Exception) {
+                    } catch (e3: Throwable) {
                         Log.e(TAG, "In-process server start failed", e3)
                     }
                 }
@@ -61,7 +61,7 @@ class TermuxBrowserService : Service() {
             }
             try {
                 context.startService(intent)
-            } catch (e: Exception) {
+            } catch (e: Throwable) {
                 Log.w(TAG, "Could not send ACTION_STOP to service; stopping ServerManager directly", e)
                 isServiceRunning = false
                 ServerManager.stop()
@@ -110,9 +110,8 @@ class TermuxBrowserService : Service() {
     }
 
     private fun startForegroundInternal(): Boolean {
-        val notification = buildNotification("Port 8765 | Headless Engine Ready")
-
         return try {
+            val notification = buildNotification("Port 8765 | Headless Engine Ready")
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 startForeground(
                     NOTIFICATION_ID,
@@ -123,7 +122,7 @@ class TermuxBrowserService : Service() {
                 startForeground(NOTIFICATION_ID, notification)
             }
             true
-        } catch (e: Exception) {
+        } catch (e: Throwable) {
             Log.e(TAG, "Error starting foreground notification", e)
             false
         }
@@ -166,16 +165,20 @@ class TermuxBrowserService : Service() {
 
     private fun createNotificationChannel() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            val channel = NotificationChannel(
-                CHANNEL_ID,
-                "Termux Browser Automation Service",
-                NotificationManager.IMPORTANCE_LOW
-            ).apply {
-                description = "Keeps REST API and headless engine running in background for Termux automation"
-                setShowBadge(false)
+            try {
+                val channel = NotificationChannel(
+                    CHANNEL_ID,
+                    "Termux Browser Automation Service",
+                    NotificationManager.IMPORTANCE_LOW
+                ).apply {
+                    description = "Keeps REST API and headless engine running in background for Termux automation"
+                    setShowBadge(false)
+                }
+                val manager = getSystemService(NotificationManager::class.java)
+                manager?.createNotificationChannel(channel)
+            } catch (e: Throwable) {
+                Log.w(TAG, "Error creating notification channel", e)
             }
-            val manager = getSystemService(NotificationManager::class.java)
-            manager?.createNotificationChannel(channel)
         }
     }
 
@@ -203,7 +206,7 @@ class TermuxBrowserService : Service() {
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setContentTitle("Termux Browser Server Active")
             .setContentText(contentText)
-            .setSmallIcon(R.mipmap.ic_launcher)
+            .setSmallIcon(R.drawable.ic_stat_tbrowser)
             .setOngoing(true)
             .setContentIntent(openPendingIntent)
             .addAction(android.R.drawable.ic_menu_close_clear_cancel, "Stop Server", stopPendingIntent)

@@ -1,8 +1,14 @@
 <?xml version="1.0" encoding="utf-8"?>
-<layer-list xmlns:android="http://schemas.android.com/apk/res/android">
-    <item
-        android:width="86dp"
-        android:height="86dp"
-        android:drawable="@drawable/tbrowser_icon_fg"
-        android:gravity="center" />
-</layer-list>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Crisp Termux-style bold white >_ prompt centered inside the 66dp safe zone -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M29,41.5 L33.5,37 L52.5,54 L33.5,71 L29,66.5 L43.2,54 Z" />
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M56,65 L78,65 L78,71 L56,71 Z" />
+</vector>

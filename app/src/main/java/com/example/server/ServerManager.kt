@@ -42,23 +42,35 @@ object ServerManager : BrowserController {
     fun start(context: Context, port: Int = 8765) {
         val app = context.applicationContext
         appContext = app
-        com.example.util.GroqAgentManager.init(app.cacheDir)
+        try {
+            app.cacheDir?.let { com.example.util.GroqAgentManager.init(it) }
+        } catch (e: Throwable) {
+            Log.w(TAG, "GroqAgentManager.init failed during startup", e)
+        }
 
         if (headlessEngine == null) {
-            headlessEngine = HeadlessWebEngine(app)
+            try {
+                headlessEngine = HeadlessWebEngine(app)
+            } catch (e: Throwable) {
+                Log.e(TAG, "HeadlessWebEngine init failed", e)
+            }
         }
 
         if (httpServer == null || httpServer?.isRunning() == false) {
             Log.d(TAG, "Starting TermuxHttpServer on port $port")
-            httpServer = TermuxHttpServer(
-                controller = this,
-                headlessController = headlessEngine,
-                onLog = { /* Logged automatically by CommandLogger */ },
-                onStatusChange = { status ->
-                    _serverStatus.value = status
-                }
-            )
-            httpServer?.start(port)
+            try {
+                httpServer = TermuxHttpServer(
+                    controller = this,
+                    headlessController = headlessEngine,
+                    onLog = { /* Logged automatically by CommandLogger */ },
+                    onStatusChange = { status ->
+                        _serverStatus.value = status
+                    }
+                )
+                httpServer?.start(port)
+            } catch (e: Throwable) {
+                Log.e(TAG, "Failed to start TermuxHttpServer on port $port", e)
+            }
         }
     }
 
