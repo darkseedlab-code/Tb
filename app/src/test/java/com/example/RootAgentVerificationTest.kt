@@ -955,4 +955,138 @@ sys.exit(p.returncode or 0)
             dir.deleteRecursively()
         }
     }
+
+    @Test
+    fun attachFlag_worksInBothRootAndNormalAgentsWithMissingAndBinaryGuards() {
+        val dir = Files.createTempDirectory("tb_attach_test_").toFile()
+        val workspace = File(dir, "my folder").apply { mkdirs() }
+        val tmpDir = File(dir, "tmp").apply { mkdirs() }
+        val txt1 = File(workspace, "attach.txt").apply {
+            writeText("SECRET_LINE_ALPHA=hello_world\nline2\n", StandardCharsets.UTF_8)
+        }
+        val txt2 = File(workspace, "second.log").apply {
+            writeText("SECOND_FILE_TOKEN=42\n", StandardCharsets.UTF_8)
+        }
+        val binFile = File(workspace, "blob.bin").apply {
+            writeBytes(byteArrayOf(0x00, 0x01, 0x02, 0x7f, 0x00, 0x41))
+        }
+        val seenBodies = CopyOnWriteArrayList<String>()
+
+        val llmServer = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        val llmPort = llmServer.address.port
+        llmServer.createContext("/v1beta/openai/chat/completions") { ex ->
+            val req = ex.requestBody.bufferedReader(StandardCharsets.UTF_8).readText()
+            seenBodies.add(req)
+            val resp = """{"choices":[{"message":{"role":"assistant","content":"Attachment received ok."}}]}"""
+                .toByteArray(StandardCharsets.UTF_8)
+            ex.responseHeaders.add("Content-Type", "application/json")
+            ex.sendResponseHeaders(200, resp.size.toLong())
+            ex.responseBody.use { it.write(resp) }
+        }
+        llmServer.start()
+
+        val bridgeServer = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        val bridgePort = bridgeServer.address.port
+        bridgeServer.createContext("/status") { ex ->
+            val ok = """{"status":"ok","mode":"ui","url":"https://example.com"}""".toByteArray(StandardCharsets.UTF_8)
+            ex.responseHeaders.add("Content-Type", "application/json")
+            ex.sendResponseHeaders(200, ok.size.toLong())
+            ex.responseBody.use { it.write(ok) }
+        }
+        bridgeServer.start()
+
+        try {
+            val scriptFile = writeScript(dir)
+            val envMap = mapOf(
+                "GEMINI_API_KEY" to "AQ_test_attach_123456",
+                "GEMINI_API_BASE" to "http://127.0.0.1:$llmPort/v1beta/openai",
+                "GEMINI_MODEL" to "gemini-4-hydrogen",
+                "TBROWSER_PORT" to bridgePort.toString(),
+                "TBROWSER_AGENT_TMP" to tmpDir.absolutePath,
+                "TBROWSER_AGENT_CONF" to File(dir, "missing.env").absolutePath,
+            )
+
+            // 1. Root agent: multiple attachments (--attach with spaces + --attach=...)
+            val pRoot = ProcessBuilder(
+                "bash", scriptFile.absolutePath,
+                "-r", "-a", "Summarize these files",
+                "--attach", txt1.absolutePath,
+                "--attach=${txt2.absolutePath}",
+                "--gemini", "--yes-all",
+                "--session", "att_root", "--cwd", workspace.absolutePath,
+            ).redirectErrorStream(true).apply { environment().putAll(envMap) }.start()
+            val outRoot = pRoot.inputStream.bufferedReader(StandardCharsets.UTF_8).readText()
+            assertEquals("Root --attach failed:\n$outRoot", 0, pRoot.waitFor())
+            assertTrue("Expected Attached (2) banner:\n$outRoot", outRoot.contains("Attached (2)"))
+            val rootBody = seenBodies[0]
+            assertTrue("Root LLM payload missing attach.txt content", rootBody.contains("SECRET_LINE_ALPHA=hello_world"))
+            assertTrue("Root LLM payload missing second.log content", rootBody.contains("SECOND_FILE_TOKEN=42"))
+            val rootHist = File(tmpDir, "tbrowser_root_agent_history_att_root.json").readText(StandardCharsets.UTF_8)
+            assertTrue("Root history should record compact tag", rootHist.contains("[Attached: attach.txt"))
+            assertFalse("Root history should NOT dump raw file body", rootHist.contains("SECRET_LINE_ALPHA=hello_world"))
+
+            // 2. Root agent: binary attachment only (no text prompt)
+            val pBin = ProcessBuilder(
+                "bash", scriptFile.absolutePath,
+                "-r", "-a", "--attach", binFile.absolutePath,
+                "--gemini", "--yes-all",
+                "--session", "att_bin", "--cwd", workspace.absolutePath,
+            ).redirectErrorStream(true).apply { environment().putAll(envMap) }.start()
+            val outBin = pBin.inputStream.bufferedReader(StandardCharsets.UTF_8).readText()
+            assertEquals("Root binary --attach failed:\n$outBin", 0, pBin.waitFor())
+            assertTrue("Expected BINARY marker in LLM payload", seenBodies[1].contains("BINARY"))
+
+            // 3. Root agent: missing file must fail loudly
+            val pMiss = ProcessBuilder(
+                "bash", scriptFile.absolutePath,
+                "-r", "-a", "check this", "--attach", File(workspace, "does_not_exist.txt").absolutePath,
+                "--gemini", "--yes-all", "--session", "att_miss",
+            ).redirectErrorStream(true).apply { environment().putAll(envMap) }.start()
+            val outMiss = pMiss.inputStream.bufferedReader(StandardCharsets.UTF_8).readText()
+            assertEquals("Expected exit 1 on missing attachment", 1, pMiss.waitFor())
+            assertTrue("Expected clear missing error:\n$outMiss", outMiss.contains("Attachment not found"))
+
+            // 4. Root agent: directory must fail loudly
+            val pDir = ProcessBuilder(
+                "bash", scriptFile.absolutePath,
+                "-r", "-a", "check dir", "--attach", workspace.absolutePath,
+                "--gemini", "--yes-all", "--session", "att_dir",
+            ).redirectErrorStream(true).apply { environment().putAll(envMap) }.start()
+            val outDir = pDir.inputStream.bufferedReader(StandardCharsets.UTF_8).readText()
+            assertEquals("Expected exit 1 on directory attachment", 1, pDir.waitFor())
+            assertTrue("Expected clear directory error:\n$outDir", outDir.contains("Attachment is a directory"))
+
+            // 5. Normal browser agent: -a with --attach
+            val pNorm = ProcessBuilder(
+                "bash", scriptFile.absolutePath,
+                "-a", "Read attached note",
+                "--attach", txt1.absolutePath,
+                "--gemini", "--yes",
+                "--session", "att_norm",
+            ).redirectErrorStream(true).apply { environment().putAll(envMap) }.start()
+            val outNorm = pNorm.inputStream.bufferedReader(StandardCharsets.UTF_8).readText()
+            assertEquals("Normal agent --attach failed:\n$outNorm", 0, pNorm.waitFor())
+            assertTrue("Expected Attached (1) banner:\n$outNorm", outNorm.contains("Attached (1)"))
+            assertTrue("Normal LLM payload missing attach.txt content", seenBodies[2].contains("SECRET_LINE_ALPHA=hello_world"))
+            val normHist = File(tmpDir, "tbrowser_agent_history_att_norm.json").readText(StandardCharsets.UTF_8)
+            assertTrue("Normal history should record compact tag", normHist.contains("[Attached: attach.txt"))
+            assertFalse("Normal history should NOT dump raw file body", normHist.contains("SECRET_LINE_ALPHA=hello_world"))
+
+            // 6. Normal browser agent: missing file must fail loudly
+            val pNormMiss = ProcessBuilder(
+                "bash", scriptFile.absolutePath,
+                "-a", "Read missing",
+                "--attach", File(workspace, "nope.txt").absolutePath,
+                "--gemini", "--yes",
+                "--session", "att_norm_miss",
+            ).redirectErrorStream(true).apply { environment().putAll(envMap) }.start()
+            val outNormMiss = pNormMiss.inputStream.bufferedReader(StandardCharsets.UTF_8).readText()
+            assertEquals("Expected exit 1 on missing normal-agent attachment", 1, pNormMiss.waitFor())
+            assertTrue("Expected clear missing error:\n$outNormMiss", outNormMiss.contains("Attachment not found"))
+        } finally {
+            llmServer.stop(0)
+            bridgeServer.stop(0)
+            dir.deleteRecursively()
+        }
+    }
 }

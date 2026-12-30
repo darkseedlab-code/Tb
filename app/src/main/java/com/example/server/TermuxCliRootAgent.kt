@@ -121,6 +121,8 @@ _tb_run_root_agent() {
     local _ra_new="0"
     local _ra_repl="0"
     local _ra_cwd="${d}PWD"
+    local _ra_attach_str=""
+    local _ra_rs=${d}'\x1e'
     local _ra_prompt_parts=()
 
     while [ ${d}# -gt 0 ]; do
@@ -136,6 +138,23 @@ _tb_run_root_agent() {
             --model=*) _ra_model_override="${d}{1#*=}"; shift ;;
             --cwd|-C) _ra_cwd="${d}2"; shift 2 2>/dev/null || shift ;;
             --cwd=*) _ra_cwd="${d}{1#*=}"; shift ;;
+            --attach|-f|--file)
+                if [ ${d}# -lt 2 ] || [ -z "${d}2" ]; then
+                    echo "[!] --attach requires a file path (e.g. --attach /path/to/attach.txt)"
+                    return 1
+                fi
+                if [ -z "${d}_ra_attach_str" ]; then _ra_attach_str="${d}2"; else _ra_attach_str="${d}{_ra_attach_str}${d}{_ra_rs}${d}2"; fi
+                shift 2
+                ;;
+            --attach=*|--file=*)
+                _att_val="${d}{1#*=}"
+                if [ -z "${d}_att_val" ]; then
+                    echo "[!] --attach= requires a non-empty file path"
+                    return 1
+                fi
+                if [ -z "${d}_ra_attach_str" ]; then _ra_attach_str="${d}_att_val"; else _ra_attach_str="${d}{_ra_attach_str}${d}{_ra_rs}${d}_att_val"; fi
+                shift
+                ;;
             --steps) _ra_steps="${d}2"; shift 2 2>/dev/null || shift ;;
             --steps=*) _ra_steps="${d}{1#*=}"; shift ;;
             --no-limit|--unlimited) _ra_steps="0"; shift ;;
@@ -207,6 +226,7 @@ _tb_run_root_agent() {
     fi
 
     TB_RA_PROMPT="${d}_ra_prompt" \
+    TB_RA_ATTACH="${d}_ra_attach_str" \
     TB_RA_PROVIDER="${d}_ra_provider" \
     TB_RA_SESSION="${d}_ra_session" \
     TB_RA_API_KEY="${d}_ra_key" \
@@ -1544,8 +1564,89 @@ class AgentState:
         self.alt_provider, self.alt_api_key, self.alt_model, self.alt_base = old_p, old_k, old_m, old_b
         return True
 
-def run_turn(st, prompt):
+MAX_ATTACH_BYTES = 262144
+MAX_ATTACH_CHARS = 24000
+MAX_TOTAL_ATTACH_CHARS = 48000
+
+def _fmt_bytes(n):
+    if n < 1024:
+        return f"{n} B"
+    if n < 1024 * 1024:
+        return f"{n / 1024.0:.1f} KB"
+    return f"{n / (1024.0 * 1024.0):.1f} MB"
+
+def _parse_attach_env(raw):
+    if not raw:
+        return []
+    return [p.strip() for p in raw.split("\x1e") if p.strip()]
+
+def load_attachments(raw_paths, cwd):
+    # Read attached files safely. Returns (ok, block_text, summary_tags, err_msg).
+    if not raw_paths:
+        return True, "", [], ""
+    sections = []
+    tags = []
+    total_chars = 0
+    for raw_p in raw_paths:
+        expanded = os.path.expanduser(raw_p)
+        abs_p = expanded if os.path.isabs(expanded) else os.path.abspath(os.path.join(cwd, expanded))
+        if not os.path.exists(abs_p):
+            return False, "", [], f"Attachment not found: {raw_p} (resolved: {abs_p})"
+        if os.path.isdir(abs_p):
+            return False, "", [], f"Attachment is a directory, not a file: {abs_p}"
+        try:
+            fsize = os.path.getsize(abs_p)
+            with open(abs_p, "rb") as f:
+                data = f.read(MAX_ATTACH_BYTES + 1)
+        except Exception as e:
+            return False, "", [], f"Cannot read attachment '{abs_p}': {e}"
+
+        name = os.path.basename(abs_p) or abs_p
+        sample = data[:4096]
+        if b"\x00" in sample:
+            tags.append(f"{name} ({_fmt_bytes(fsize)}, binary)")
+            sections.append(
+                f"--- FILE: {abs_p} ({fsize} bytes, BINARY) ---\n"
+                f"[Binary file omitted from text prompt; use run_shell/run_root to inspect if needed.]\n"
+                f"--- END FILE: {abs_p} ---"
+            )
+            continue
+
+        byte_truncated = len(data) > MAX_ATTACH_BYTES
+        if byte_truncated:
+            data = data[:MAX_ATTACH_BYTES]
+        text = data.decode("utf-8", errors="replace")
+        line_count = text.count("\n") + (1 if text and not text.endswith("\n") else 0)
+        rem = MAX_TOTAL_ATTACH_CHARS - total_chars
+        cap = min(MAX_ATTACH_CHARS, max(0, rem))
+        truncated = byte_truncated
+        if len(text) > cap:
+            orig_len = len(text)
+            text = text[:cap] + f"\n... [truncated — showing {cap} of {orig_len} chars (total file {_fmt_bytes(fsize)}); use read_file for more]"
+            truncated = True
+        total_chars += min(len(text), MAX_ATTACH_CHARS)
+        note = " [truncated]" if truncated else ""
+        tags.append(f"{name} ({_fmt_bytes(fsize)}, {line_count} lines{note})")
+        sections.append(
+            f"--- FILE: {abs_p} ({fsize} bytes, {line_count} lines{note}) ---\n"
+            f"{text}\n"
+            f"--- END FILE: {abs_p} ---"
+        )
+    block = f"\n\n=== ATTACHED FILES ({len(sections)}) ===\n" + "\n\n".join(sections)
+    return True, block, tags, ""
+
+def run_turn(st, prompt, attachments=None):
     t_start = time.time()
+    att_ok, att_block, att_tags, att_err = load_attachments(attachments or [], st.cwd)
+    if not att_ok:
+        print(red_bold(f"[!] {att_err}"), file=sys.stderr)
+        return 1
+    if att_tags:
+        print(cyan(f"  📎 Attached ({len(att_tags)}): ") + white(", ".join(att_tags)), flush=True)
+    effective_prompt = prompt.strip() or "Analyze the attached file(s) and help with any issues or key findings."
+    llm_user_content = effective_prompt + att_block
+    history_user_content = effective_prompt + (f"\n[Attached: {', '.join(att_tags)}]" if att_tags else "")
+
     prior_msgs = st.data.get("messages", [])
     summary = str(st.data.get("summary", "")).strip()
     proj_ctx = load_project_context(st.cwd)
@@ -1559,7 +1660,7 @@ def run_turn(st, prompt):
 
     active_msgs = [{"role": "system", "content": sys_content}]
     active_msgs.extend(build_context_messages(prior_msgs))
-    active_msgs.append({"role": "user", "content": prompt})
+    active_msgs.append({"role": "user", "content": llm_user_content})
 
     executed_digest = []
     real_exec_counts = {"shell": 0, "root": 0, "file": 0, "other": 0}
@@ -1994,17 +2095,20 @@ def run_turn(st, prompt):
 
     # Store actions in a SEPARATE JSON field so the LLM never mimics fake '[Actions this turn: ...]' receipts!
     clean_persisted, _ = strip_fake_receipts(final_answer or "Stopped by user.")
-    st.data["messages"].append({"role": "user", "content": prompt, "ts": now_iso()})
+    st.data["messages"].append({"role": "user", "content": history_user_content, "ts": now_iso()})
     st.data["messages"].append({"role": "assistant", "content": clean_persisted, "actions": executed_digest, "ts": now_iso()})
     save_history(st.hist_path, st.data)
-    append_log(st.log_path, "USER", prompt)
+    append_log(st.log_path, "USER", history_user_content)
     for item in executed_digest:
         append_log(st.log_path, "TOOL", item)
     append_log(st.log_path, "AGENT", clean_persisted)
     return 0
 
-def run_repl(st):
-    print(dim("  Interactive OpenCode REPL ready. Commands: /help /status /model /provider /undo /cd /clear /exit"))
+def run_repl(st, initial_attachments=None):
+    queued_attachments = list(initial_attachments or [])
+    if queued_attachments:
+        print(cyan(f"  📎 Queued for next message: ") + white(", ".join(queued_attachments)))
+    print(dim("  Interactive OpenCode REPL ready. Commands: /help /status /attach /detach /model /provider /undo /cd /clear /exit"))
     while True:
         try:
             line = prompt_interactive(cyan(f"\n[{st.session}] ") + white_bold("❯ "))
@@ -2022,6 +2126,8 @@ def run_repl(st):
         if text == "/help":
             print(white("  /help                Show slash commands"))
             print(white("  /status              Show provider, model, cwd, memory & tokens"))
+            print(white("  /attach <file>       Attach file to next message (repeatable)"))
+            print(white("  /detach              Clear queued attachments"))
             print(white("  /model <id>          Switch active model mid-session"))
             print(white("  /provider <p>        Switch provider (gemini|groq) if key configured"))
             print(white("  /undo                Revert last write_file/edit_file checkpoint"))
@@ -2032,6 +2138,18 @@ def run_repl(st):
         if text == "/status":
             print(white(f"  provider={st.provider} | model={st.model} | cwd={st.cwd}"))
             print(white(f"  session={st.session} | msgs={len(st.data.get('messages', []))} | tokens={st.total_tokens:,}"))
+            if queued_attachments:
+                print(cyan(f"  queued attachments: {', '.join(queued_attachments)}"))
+            continue
+        if text.startswith("/attach "):
+            p_raw = text[8:].strip().strip('"').strip("'")
+            if p_raw:
+                queued_attachments.append(p_raw)
+                print(green(f"  ✓ Queued attachment: {p_raw} (total: {len(queued_attachments)})"))
+            continue
+        if text == "/detach":
+            queued_attachments.clear()
+            print(green("  ✓ Cleared queued attachments."))
             continue
         if text == "/clear":
             st.data = load_history(st.hist_path, st.session, reset=True)
@@ -2063,25 +2181,28 @@ def run_repl(st):
             else:
                 print(red(f"  ✗ Not a directory: {nxt}"))
             continue
-        run_turn(st, text)
+        run_atts = list(queued_attachments)
+        queued_attachments.clear()
+        run_turn(st, text, attachments=run_atts)
     return 0
 
 def main():
     st = AgentState()
     prompt = os.environ.get("TB_RA_PROMPT", "").strip()
+    attachments = _parse_attach_env(os.environ.get("TB_RA_ATTACH", ""))
     force_repl = os.environ.get("TB_RA_REPL", "0") == "1"
-    repl_mode = force_repl or (not prompt)
+    repl_mode = force_repl or (not prompt and not attachments)
     uid = os.geteuid() if hasattr(os, "geteuid") else -1
 
     print_header(st.provider, st.model, st.cwd, uid, st.session, st.hist_path, st.auto_yes, st.auto_root, st.no_exec, bool(st.alt_api_key), repl_mode)
 
     if repl_mode:
-        if not prompt and not sys.stdin.isatty():
+        if not prompt and not attachments and not sys.stdin.isatty():
             # Allow piped one-shot or graceful hint in non-TTY
-            print(white("Usage: tbrowser -r -a \"<prompt>\" [--yes-all] [--provider gemini|groq] [--model <id>] [--session <name>] [--cwd <dir>] [--steps <n>] [--no-exec] [--new]"))
+            print(white("Usage: tbrowser -r -a \"<prompt>\" [--attach <file>] [--yes-all] [--provider gemini|groq] [--model <id>] [--session <name>] [--cwd <dir>] [--steps <n>] [--no-exec] [--new]"))
             sys.exit(1)
-        sys.exit(run_repl(st))
-    sys.exit(run_turn(st, prompt))
+        sys.exit(run_repl(st, initial_attachments=attachments))
+    sys.exit(run_turn(st, prompt, attachments=attachments))
 
 if __name__ == "__main__":
     main()

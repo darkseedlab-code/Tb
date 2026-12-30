@@ -515,8 +515,8 @@ TBUNDO
                     ;;
                 help|-h|--help)
                     echo "Usage:"
-                    echo "  tbrowser -a \"<prompt>\" [--provider gemini|groq|--gemini|--groq] [--session <name>] [--model <id>] [--steps <n>] [--yes] [--yes-all] [--no-exec] [--new]"
-                    echo "  tbrowser -r -a \"<prompt>\" --yes-all  (standalone OpenCode root agent, 0% tbrowser!)"
+                    echo "  tbrowser -a \"<prompt>\" [--attach <file>] [--provider gemini|groq|--gemini|--groq] [--session <name>] [--model <id>] [--steps <n>] [--yes] [--yes-all] [--no-exec] [--new]"
+                    echo "  tbrowser -r -a \"<prompt>\" [--attach <file>] --yes-all  (standalone OpenCode root agent, 0% tbrowser!)"
                     echo "  tbrowser agent <key|gemini-key|provider|config|model|models|status|history|root-history|undo|sessions|clear|doctor>"
                     exit 0
                     ;;
@@ -536,6 +536,8 @@ TBUNDO
         tb_ag_priv="0"
         tb_ag_noexec="0"
         tb_ag_new="0"
+        tb_ag_attach_str=""
+        tb_ag_rs=${d}'\x1e'
         tb_ag_prompt_parts=()
         while [ ${d}# -gt 0 ]; do
             case "${d}1" in
@@ -547,6 +549,23 @@ TBUNDO
                 --session=*) tb_ag_session="${d}{1#*=}"; shift ;;
                 --model|-m) tb_ag_model_override="${d}2"; shift 2 2>/dev/null || shift ;;
                 --model=*) tb_ag_model_override="${d}{1#*=}"; shift ;;
+                --attach|-f|--file)
+                    if [ ${d}# -lt 2 ] || [ -z "${d}2" ]; then
+                        echo "[!] --attach requires a file path (e.g. --attach /path/to/attach.txt)"
+                        exit 1
+                    fi
+                    if [ -z "${d}tb_ag_attach_str" ]; then tb_ag_attach_str="${d}2"; else tb_ag_attach_str="${d}{tb_ag_attach_str}${d}{tb_ag_rs}${d}2"; fi
+                    shift 2
+                    ;;
+                --attach=*|--file=*)
+                    _att_val="${d}{1#*=}"
+                    if [ -z "${d}_att_val" ]; then
+                        echo "[!] --attach= requires a non-empty file path"
+                        exit 1
+                    fi
+                    if [ -z "${d}tb_ag_attach_str" ]; then tb_ag_attach_str="${d}_att_val"; else tb_ag_attach_str="${d}{tb_ag_attach_str}${d}{tb_ag_rs}${d}_att_val"; fi
+                    shift
+                    ;;
                 --steps) tb_ag_steps="${d}2"; shift 2 2>/dev/null || shift ;;
                 --steps=*) tb_ag_steps="${d}{1#*=}"; shift ;;
                 --no-limit|--unlimited) tb_ag_steps="0"; shift ;;
@@ -576,13 +595,17 @@ TBUNDO
             tb_ag_alt_model="${d}{GEMINI_MODEL:-gemini-4-hydrogen}"
         fi
         tb_ag_prompt="${d}{tb_ag_prompt_parts[*]}"
-        if [ -z "${d}tb_ag_prompt" ]; then
-            echo "Usage: tbrowser -a \"<command prompt>\" [--provider gemini|groq|--gemini|--groq] [--session <name>] [--model <id>] [--steps <n>] [--yes] [--yes-all] [--no-exec] [--new]"
+        if [ -z "${d}tb_ag_prompt" ] && [ -z "${d}tb_ag_attach_str" ]; then
+            echo "Usage: tbrowser -a \"<command prompt>\" [--attach <file>] [--provider gemini|groq|--gemini|--groq] [--session <name>] [--model <id>] [--steps <n>] [--yes] [--yes-all] [--no-exec] [--new]"
             echo "Setup: tbrowser agent key <gsk_...>  |  tbrowser agent gemini-key <AIza...>"
             exit 1
         fi
         ensure_server
         if ! command -v python3 >/dev/null 2>&1; then
+            if [ -n "${d}tb_ag_attach_str" ]; then
+                echo "[!] --attach requires python3 locally. Install with: pkg install python"
+                exit 1
+            fi
             echo "[i] python3 not found locally — falling back to app server /agent/chat..."
             p_esc=${d}(json_esc "${d}tb_ag_prompt")
             s_esc=${d}(json_esc "${d}tb_ag_session")
@@ -620,6 +643,8 @@ TBUNDO
         fi
         TB_SELF_BIN="${d}0" \
         TB_AG_PROMPT="${d}tb_ag_prompt" \
+        TB_AG_ATTACH="${d}tb_ag_attach_str" \
+        TB_AG_CWD="${d}PWD" \
         TB_AG_SESSION="${d}tb_ag_session" \
         TB_AG_PROVIDER="${d}tb_ag_provider" \
         TB_AG_API_KEY="${d}tb_ag_key" \
@@ -1147,6 +1172,77 @@ def exec_tbrowser(tb_bin, tokens):
             return 1, f"Execution error: {e}"
     return 1, "Execution error: bridge unavailable"
 
+MAX_ATTACH_BYTES = 262144
+MAX_ATTACH_CHARS = 24000
+MAX_TOTAL_ATTACH_CHARS = 48000
+
+def _fmt_bytes(n):
+    if n < 1024:
+        return f"{n} B"
+    if n < 1024 * 1024:
+        return f"{n / 1024.0:.1f} KB"
+    return f"{n / (1024.0 * 1024.0):.1f} MB"
+
+def _parse_attach_env(raw):
+    if not raw:
+        return []
+    return [p.strip() for p in raw.split("\x1e") if p.strip()]
+
+def load_attachments(raw_paths, cwd):
+    # Read attached files safely. Returns (ok, block_text, summary_tags, err_msg).
+    if not raw_paths:
+        return True, "", [], ""
+    sections = []
+    tags = []
+    total_chars = 0
+    for raw_p in raw_paths:
+        expanded = os.path.expanduser(raw_p)
+        abs_p = expanded if os.path.isabs(expanded) else os.path.abspath(os.path.join(cwd, expanded))
+        if not os.path.exists(abs_p):
+            return False, "", [], f"Attachment not found: {raw_p} (resolved: {abs_p})"
+        if os.path.isdir(abs_p):
+            return False, "", [], f"Attachment is a directory, not a file: {abs_p}"
+        try:
+            fsize = os.path.getsize(abs_p)
+            with open(abs_p, "rb") as f:
+                data = f.read(MAX_ATTACH_BYTES + 1)
+        except Exception as e:
+            return False, "", [], f"Cannot read attachment '{abs_p}': {e}"
+
+        name = os.path.basename(abs_p) or abs_p
+        sample = data[:4096]
+        if b"\x00" in sample:
+            tags.append(f"{name} ({_fmt_bytes(fsize)}, binary)")
+            sections.append(
+                f"--- FILE: {abs_p} ({fsize} bytes, BINARY) ---\n"
+                f"[Binary file omitted from text prompt.]\n"
+                f"--- END FILE: {abs_p} ---"
+            )
+            continue
+
+        byte_truncated = len(data) > MAX_ATTACH_BYTES
+        if byte_truncated:
+            data = data[:MAX_ATTACH_BYTES]
+        text = data.decode("utf-8", errors="replace")
+        line_count = text.count("\n") + (1 if text and not text.endswith("\n") else 0)
+        rem = MAX_TOTAL_ATTACH_CHARS - total_chars
+        cap = min(MAX_ATTACH_CHARS, max(0, rem))
+        truncated = byte_truncated
+        if len(text) > cap:
+            orig_len = len(text)
+            text = text[:cap] + f"\n... [truncated — showing {cap} of {orig_len} chars (total file {_fmt_bytes(fsize)})]"
+            truncated = True
+        total_chars += min(len(text), MAX_ATTACH_CHARS)
+        note = " [truncated]" if truncated else ""
+        tags.append(f"{name} ({_fmt_bytes(fsize)}, {line_count} lines{note})")
+        sections.append(
+            f"--- FILE: {abs_p} ({fsize} bytes, {line_count} lines{note}) ---\n"
+            f"{text}\n"
+            f"--- END FILE: {abs_p} ---"
+        )
+    block = f"\n\n=== ATTACHED FILES ({len(sections)}) ===\n" + "\n\n".join(sections)
+    return True, block, tags, ""
+
 def main():
     provider = os.environ.get("TB_AG_PROVIDER", "groq").strip().lower()
     if provider not in ("groq", "gemini"):
@@ -1159,7 +1255,16 @@ def main():
     session = sanitize_session(os.environ.get("TB_AG_SESSION", "default"))
     tmp_dir = os.environ.get("TB_AG_TMP", "/tmp").strip()
     tb_bin = os.environ.get("TB_SELF_BIN", "tbrowser")
-    prompt = os.environ.get("TB_AG_PROMPT", "").strip()
+    cwd = os.environ.get("TB_AG_CWD", os.getcwd()).strip() or os.getcwd()
+    raw_prompt = os.environ.get("TB_AG_PROMPT", "").strip()
+    attachments = _parse_attach_env(os.environ.get("TB_AG_ATTACH", ""))
+    att_ok, att_block, att_tags, att_err = load_attachments(attachments, cwd)
+    if not att_ok:
+        print(f"[!] {att_err}", file=sys.stderr)
+        sys.exit(1)
+    prompt = raw_prompt or "Analyze the attached file(s) and help with any issues or key findings."
+    llm_user_content = prompt + att_block
+    history_user_content = prompt + (f"\n[Attached: {', '.join(att_tags)}]" if att_tags else "")
     auto_yes = os.environ.get("TB_AG_YES", "0") == "1"
     allow_priv = os.environ.get("TB_AG_PRIV", "0") == "1"
     no_exec = os.environ.get("TB_AG_NOEXEC", "0") == "1"
@@ -1209,10 +1314,12 @@ def main():
         ctx_chars += len(txt)
     kept_ctx.reverse()
     active_msgs.extend(kept_ctx)
-    active_msgs.append({"role": "user", "content": prompt})
+    active_msgs.append({"role": "user", "content": llm_user_content})
 
     print(f"🤖 [tbrowser-agent v8.5.0] provider={provider} | model={model} | session={session} | memory={len(prior_msgs)} msgs | tools={len(known_subs) or 'all'}")
     print(f"💾 History: {hist_path}")
+    if att_tags:
+        print(f"📎 Attached ({len(att_tags)}): {', '.join(att_tags)}")
 
     alt_provider = os.environ.get("TB_AG_ALT_PROVIDER", "").strip().lower()
     alt_api_key = os.environ.get("TB_AG_ALT_API_KEY", "").strip()
@@ -1303,10 +1410,10 @@ def main():
                 print(f"[!] {err_s}", file=sys.stderr)
                 if executed_digest:
                     partial = f"Stopped early ({err_s[:160]})."
-                    data["messages"].append({"role": "user", "content": prompt, "ts": now_iso()})
+                    data["messages"].append({"role": "user", "content": history_user_content, "ts": now_iso()})
                     data["messages"].append({"role": "assistant", "content": partial, "commands": executed_digest, "ts": now_iso()})
                     save_history(hist_path, data)
-                append_log(log_path, "USER", prompt)
+                append_log(log_path, "USER", history_user_content)
                 append_log(log_path, "ERROR", err_s)
                 sys.exit(1)
         if aborted:
@@ -1453,10 +1560,10 @@ def main():
     print("============================================================")
 
     clean_persisted, _ = strip_fake_receipts(final_answer or "Stopped by user.")
-    data["messages"].append({"role": "user", "content": prompt, "ts": now_iso()})
+    data["messages"].append({"role": "user", "content": history_user_content, "ts": now_iso()})
     data["messages"].append({"role": "assistant", "content": clean_persisted, "commands": executed_digest, "ts": now_iso()})
     save_history(hist_path, data)
-    append_log(log_path, "USER", prompt)
+    append_log(log_path, "USER", history_user_content)
     for item in executed_digest:
         append_log(log_path, "TOOL", item)
     append_log(log_path, "AGENT", clean_persisted)
