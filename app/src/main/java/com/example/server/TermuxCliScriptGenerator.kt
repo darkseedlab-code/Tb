@@ -8,7 +8,7 @@ object TermuxCliScriptGenerator {
 
     const val CLI_VERSION = "8.5.0"
 
-    private val AGENT_META_COMMANDS = setOf("-a", "--agent", "agent", "ask", "-r", "--root-agent", "-ra")
+    private val AGENT_META_COMMANDS = setOf("-a", "--agent", "agent", "ask", "-r", "--root-agent", "-ra", "-ri", "-ria", "-rai")
 
     @Volatile
     private var cachedTopLevelCommands: Set<String>? = null

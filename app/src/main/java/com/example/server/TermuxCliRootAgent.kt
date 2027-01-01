@@ -35,6 +35,10 @@ object TermuxCliRootAgent {
     echo "      --repl                        Force interactive chat REPL mode"
     echo "      --no-exec | --plan            Preview actions & diffs without executing"
     echo "      --new | --fresh               Reset root agent /tmp session memory"
+    echo "      -i | --inspect                Phone/dir tree + safe read + bug/leak/error scan, verify, fix & summary"
+    echo "      -r -i -a \"<problem>\" --yes-all  Targeted inspection focused on your prompt/problem + auto-fix"
+    echo "      --inspect-root <dir>          Custom root directory for -i inspection scan"
+    echo "      --inspect-depth <n>           Max tree recursion depth for -i (default: 4)"
 """
 
     fun generateRootAgentHelperBlock(): String {
@@ -120,6 +124,10 @@ _tb_run_root_agent() {
     local _ra_noexec="0"
     local _ra_new="0"
     local _ra_repl="0"
+    local _ra_inspect="0"
+    local _ra_inspect_root=""
+    local _ra_inspect_depth="0"
+    local _ra_cwd_explicit="0"
     local _ra_cwd="${d}PWD"
     local _ra_attach_str=""
     local _ra_rs=${d}'\x1e'
@@ -136,8 +144,8 @@ _tb_run_root_agent() {
             --session=*) _ra_session="${d}{1#*=}"; shift ;;
             --model|-m) _ra_model_override="${d}2"; shift 2 2>/dev/null || shift ;;
             --model=*) _ra_model_override="${d}{1#*=}"; shift ;;
-            --cwd|-C) _ra_cwd="${d}2"; shift 2 2>/dev/null || shift ;;
-            --cwd=*) _ra_cwd="${d}{1#*=}"; shift ;;
+            --cwd|-C) _ra_cwd="${d}2"; _ra_cwd_explicit="1"; shift 2 2>/dev/null || shift ;;
+            --cwd=*) _ra_cwd="${d}{1#*=}"; _ra_cwd_explicit="1"; shift ;;
             --attach|-f|--file)
                 if [ ${d}# -lt 2 ] || [ -z "${d}2" ]; then
                     echo "[!] --attach requires a file path (e.g. --attach /path/to/attach.txt)"
@@ -155,6 +163,17 @@ _tb_run_root_agent() {
                 if [ -z "${d}_ra_attach_str" ]; then _ra_attach_str="${d}_att_val"; else _ra_attach_str="${d}{_ra_attach_str}${d}{_ra_rs}${d}_att_val"; fi
                 shift
                 ;;
+            -i|--inspect|--inspection|-ia|-ai|-ri|-ria|-rai) _ra_inspect="1"; shift ;;
+            --inspect-root)
+                if [ ${d}# -lt 2 ] || [ -z "${d}2" ]; then
+                    echo "[!] --inspect-root requires a directory path"
+                    return 1
+                fi
+                _ra_inspect="1"; _ra_inspect_root="${d}2"; shift 2
+                ;;
+            --inspect-root=*) _ra_inspect="1"; _ra_inspect_root="${d}{1#*=}"; shift ;;
+            --inspect-depth) _ra_inspect="1"; _ra_inspect_depth="${d}2"; shift 2 2>/dev/null || shift ;;
+            --inspect-depth=*) _ra_inspect="1"; _ra_inspect_depth="${d}{1#*=}"; shift ;;
             --steps) _ra_steps="${d}2"; shift 2 2>/dev/null || shift ;;
             --steps=*) _ra_steps="${d}{1#*=}"; shift ;;
             --no-limit|--unlimited) _ra_steps="0"; shift ;;
@@ -238,15 +257,19 @@ _tb_run_root_agent() {
     TB_RA_ALT_BASE="${d}_ra_alt_base" \
     TB_RA_TMP="${d}_ra_tmp" \
     TB_RA_CWD="${d}_ra_cwd" \
+    TB_RA_CWD_EXPLICIT="${d}_ra_cwd_explicit" \
     TB_RA_STEPS="${d}_ra_steps" \
     TB_RA_YES="${d}_ra_yes" \
     TB_RA_YES_ROOT="${d}_ra_yes_root" \
     TB_RA_NOEXEC="${d}_ra_noexec" \
     TB_RA_NEW="${d}_ra_new" \
     TB_RA_REPL="${d}_ra_repl" \
+    TB_RA_INSPECT="${d}_ra_inspect" \
+    TB_RA_INSPECT_ROOT="${d}_ra_inspect_root" \
+    TB_RA_INSPECT_DEPTH="${d}_ra_inspect_depth" \
     TB_RA_BLOCKED_PORT="${d}{PORT:-8765}" \
     python3 -c 'import os; exec(compile(os.fdopen(3, "r", encoding="utf-8").read(), "<tbrowser-root-agent>", "exec"))' 3<<'TBROOTAGENTPY'
-import contextlib, datetime, difflib, fnmatch, gzip, http.client, json, os, random, re, shutil, signal, socket, ssl, subprocess, sys, threading, time, urllib.error, urllib.parse, urllib.request
+import contextlib, datetime, difflib, fnmatch, gzip, http.client, json, os, random, re, shutil, signal, socket, ssl, stat, subprocess, sys, threading, time, urllib.error, urllib.parse, urllib.request, xml.etree.ElementTree as ET
 
 NO_COLOR = os.environ.get("NO_COLOR", "") == "1"
 
@@ -723,8 +746,11 @@ def load_project_context(cwd):
             pass
     return "\n\n".join(parts)
 
-def print_header(provider, model, cwd, uid, session, hist_path, auto_yes, auto_root, no_exec, has_alt, repl_mode):
-    if repl_mode:
+def print_header(provider, model, cwd, uid, session, hist_path, auto_yes, auto_root, no_exec, has_alt, repl_mode, inspect_mode=False):
+    if inspect_mode:
+        suffix = "PLAN-ONLY" if no_exec else ("AUTO-ALL" if auto_root else ("AUTO-FIX" if auto_yes else "VERIFY"))
+        mode = f"INSPECT (-i) | {suffix}"
+    elif repl_mode:
         mode = "REPL (AUTO-ROOT)" if auto_root else "REPL"
     elif no_exec:
         mode = "PLAN-ONLY"
@@ -1537,6 +1563,14 @@ class AgentState:
         self.auto_root = os.environ.get("TB_RA_YES_ROOT", "0") == "1"
         self.no_exec = os.environ.get("TB_RA_NOEXEC", "0") == "1"
         self.reset = os.environ.get("TB_RA_NEW", "0") == "1"
+        self.cwd_explicit = os.environ.get("TB_RA_CWD_EXPLICIT", "0") == "1"
+        self.inspect_mode = os.environ.get("TB_RA_INSPECT", "0") == "1"
+        self.inspect_root = os.environ.get("TB_RA_INSPECT_ROOT", "").strip()
+        try:
+            _id = int(os.environ.get("TB_RA_INSPECT_DEPTH", "0").strip() or "0")
+            self.inspect_depth = max(0, min(_id, 8))
+        except ValueError:
+            self.inspect_depth = 0
         self.blocked_port = os.environ.get("TB_RA_BLOCKED_PORT", "8765").strip() or "8765"
         raw_steps = os.environ.get("TB_RA_STEPS", "0").strip().lower()
         if raw_steps in ("", "0", "none", "inf", "unlimited", "nolimit"):
@@ -1635,7 +1669,392 @@ def load_attachments(raw_paths, cwd):
     block = f"\n\n=== ATTACHED FILES ({len(sections)}) ===\n" + "\n\n".join(sections)
     return True, block, tags, ""
 
-def run_turn(st, prompt, attachments=None):
+INSPECT_SKIP_DIRS = {
+    ".git", "node_modules", "__pycache__", ".gradle", "build", "dist",
+    ".cache", "venv", ".venv", ".idea", ".kotlin", "lost+found"
+}
+INSPECT_SKIP_ABS = (
+    "/proc", "/sys", "/dev", "/acct", "/apex", "/config",
+    "/d", "/debug_ramdisk", "/mnt/runtime", "/vendor/firmware"
+)
+MAX_INSPECT_FILE_BYTES = 262144
+MAX_INSPECT_FILES = 180
+MAX_TREE_ENTRIES = 600
+MAX_INSPECT_SECONDS = 12.0
+INSPECT_SEV_ORDER = {"CRITICAL": 0, "HIGH": 1, "MEDIUM": 2, "LOW": 3}
+
+INSPECT_SECRET_RULES = [
+    ("CRITICAL", "LEAK", "Hardcoded Google/Gemini API key", re.compile(r"\bAIza[0-9A-Za-z\-_]{30,}\b")),
+    ("CRITICAL", "LEAK", "Hardcoded Groq API key", re.compile(r"\bgsk_[0-9A-Za-z]{20,}\b")),
+    ("CRITICAL", "LEAK", "Hardcoded OpenAI/Bearer sk- key", re.compile(r"\bsk-[0-9A-Za-z\-_]{24,}\b")),
+    ("CRITICAL", "LEAK", "Hardcoded GitHub token", re.compile(r"\bgh[pousr]_[0-9A-Za-z]{20,}\b")),
+    ("CRITICAL", "LEAK", "Hardcoded AWS access key", re.compile(r"\bAKIA[0-9A-Z]{16}\b")),
+    ("CRITICAL", "LEAK", "Embedded private key block", re.compile(r"-----BEGIN (?:RSA |EC |OPENSSH |DSA )?PRIVATE KEY-----")),
+    ("HIGH", "LEAK", "Possible hardcoded credential/secret", re.compile(r"(?i)\b(?:api[_-]?key|secret|password|passwd|access[_-]?token|auth[_-]?token)\s*[:=]\s*['\"](?!\s*['\"]|MY_|YOUR_|EXAMPLE|CHANGE_ME|<|\$\{|\$)[A-Za-z0-9+/=_\-:.@!]{12,}['\"]")),
+]
+
+INSPECT_BUG_RULES = [
+    ("HIGH", "BUG", "Dangerous shell=True execution", re.compile(r"\bsubprocess\.(?:run|Popen|call|check_output)\([^\n]*shell\s*=\s*True")),
+    ("HIGH", "BUG", "Dynamic eval()/exec() usage", re.compile(r"(?<!\.)\b(?:eval|exec)\s*\(")),
+    ("HIGH", "BUG", "Unsafe chmod 777 permission", re.compile(r"\bchmod\s+(?:-R\s+)?0?777\b")),
+    ("MEDIUM", "FLOW", "Bare except clause swallows errors", re.compile(r"^\s*except\s*:\s*(?:#.*)?$")),
+    ("MEDIUM", "FLOW", "os.popen() leaks shell/pipe handling", re.compile(r"\bos\.popen\s*\(")),
+    ("MEDIUM", "CRASH_LOG", "Runtime exception/crash trace found", re.compile(r"(?:Traceback \(most recent call last\)|FATAL EXCEPTION:|NullPointerException|OutOfMemoryError|ANR in |Segmentation fault)")),
+    ("LOW", "BUG", "Explicit FIXME/BUG marker", re.compile(r"(?i)\b(?:FIXME|BUG|HACK)\s*:")),
+]
+
+INSPECT_SENSITIVE_NAMES = (".env", "agent.env", "id_rsa", "id_ed25519", "credentials.json")
+INSPECT_TEXT_EXTS = {
+    ".py", ".sh", ".bash", ".zsh", ".js", ".ts", ".mjs", ".cjs", ".json", ".yaml", ".yml",
+    ".toml", ".ini", ".cfg", ".conf", ".env", ".xml", ".html", ".css", ".md", ".txt", ".log",
+    ".kt", ".java", ".gradle", ".kts", ".properties", ".sql", ".c", ".h", ".cpp", ".go", ".rs",
+}
+
+def _is_unsafe_inspect_path(p):
+    norm = os.path.normpath(p)
+    for pref in INSPECT_SKIP_ABS:
+        if norm == pref or norm.startswith(pref + "/"):
+            return True
+    return False
+
+def _redact_secret(line):
+    out = line.strip()
+    out = re.sub(r"\b(AIza)[0-9A-Za-z\-_]{10,}", r"\1****REDACTED****", out)
+    out = re.sub(r"\b(gsk_)[0-9A-Za-z]{8,}", r"\1****REDACTED****", out)
+    out = re.sub(r"\b(sk-)[0-9A-Za-z\-_]{8,}", r"\1****REDACTED****", out)
+    out = re.sub(r"\b(gh[pousr]_)[0-9A-Za-z]{8,}", r"\1****REDACTED****", out)
+    out = re.sub(r"\b(AKIA)[0-9A-Z]{8,}", r"\1****REDACTED****", out)
+    out = re.sub(r"(?i)(password|passwd|secret|api[_-]?key|access[_-]?token|auth[_-]?token)(\s*[:=]\s*['\"])([^'\"]{6,})(['\"])", r"\1\2****REDACTED****\4", out)
+    return out[:140]
+
+def _resolve_inspect_roots(st, override_root=""):
+    if override_root:
+        target = resolve_path(st.cwd, override_root)
+        if not os.path.exists(target):
+            return False, [], f"Inspection root not found: {override_root} (resolved: {target})"
+        if not os.path.isdir(target):
+            return False, [], f"Inspection root is not a directory: {target}"
+        if _is_unsafe_inspect_path(target):
+            return False, [], f"Refusing unsafe virtual/kernel path for inspection: {target}"
+        return True, [target], ""
+    if st.cwd_explicit:
+        if _is_unsafe_inspect_path(st.cwd):
+            return False, [], f"Refusing unsafe virtual/kernel path for inspection: {st.cwd}"
+        return True, [st.cwd], ""
+    candidates = [
+        st.cwd,
+        "/data/data/com.termux/files/home",
+        "/storage/emulated/0/TermuxBrowser",
+        "/storage/emulated/0/Download",
+        "/storage/emulated/0/Documents",
+    ]
+    roots = []
+    seen = set()
+    for c in candidates:
+        if not c or not os.path.isdir(c) or _is_unsafe_inspect_path(c):
+            continue
+        rp = os.path.realpath(c)
+        if rp not in seen:
+            seen.add(rp)
+            roots.append(c)
+    if not roots:
+        roots = [st.cwd]
+    return True, roots, ""
+
+def _check_file_syntax(abs_p, ext, text):
+    issues = []
+    if ext == ".py":
+        try:
+            compile(text, abs_p, "exec")
+        except SyntaxError as e:
+            issues.append(("HIGH", "SYNTAX", abs_p, int(e.lineno or 1), f"Python SyntaxError: {e.msg}"))
+    elif ext == ".json":
+        try:
+            json.loads(text)
+        except json.JSONDecodeError as e:
+            issues.append(("HIGH", "SYNTAX", abs_p, int(e.lineno or 1), f"JSON parse error: {e.msg}"))
+    elif ext == ".xml":
+        try:
+            ET.fromstring(text)
+        except ET.ParseError as e:
+            ln = int(e.position[0]) if hasattr(e, "position") and e.position else 1
+            issues.append(("HIGH", "SYNTAX", abs_p, ln, f"XML parse error: {e}"))
+    elif ext in (".sh", ".bash") and shutil.which("bash"):
+        try:
+            r = subprocess.run(["bash", "-n", abs_p], capture_output=True, text=True, timeout=4)
+            if r.returncode != 0:
+                err_txt = (r.stderr or r.stdout or "shell syntax error").strip().splitlines()[0][:140]
+                m_ln = re.search(r"line\s+(\d+)", err_txt)
+                ln = int(m_ln.group(1)) if m_ln else 1
+                issues.append(("HIGH", "SYNTAX", abs_p, ln, f"Bash syntax error: {err_txt}"))
+        except Exception:
+            pass
+    return issues
+
+def _scan_text_content(abs_p, text, findings):
+    ext = os.path.splitext(abs_p)[1].lower()
+    base = os.path.basename(abs_p).lower()
+    # Skip self-scanning regex definitions in docs/tests? Keep accurate & verify with AI.
+    findings.extend(_check_file_syntax(abs_p, ext, text))
+    lines = text.splitlines()
+    for idx, line in enumerate(lines, start=1):
+        if len(findings) >= 120:
+            break
+        low = line.lower()
+        is_env_lookup = ("os.environ" in low or "getenv" in low or "process.env" in low)
+        if not is_env_lookup:
+            for sev, cat, desc, pat in INSPECT_SECRET_RULES:
+                if pat.search(line):
+                    findings.append((sev, cat, abs_p, idx, f"{desc}: {_redact_secret(line)}"))
+                    break
+        if ext in (".log", ".txt") or base.endswith("log"):
+            for sev, cat, desc, pat in INSPECT_BUG_RULES:
+                if cat == "CRASH_LOG" and pat.search(line):
+                    findings.append((sev, cat, abs_p, idx, f"{desc}: {line.strip()[:120]}"))
+                    break
+        else:
+            for sev, cat, desc, pat in INSPECT_BUG_RULES:
+                if pat.search(line):
+                    # Avoid flagging comment-only mentions of eval/exec
+                    if desc.startswith("Dynamic eval") and line.lstrip().startswith(("#", "//", "*")):
+                        continue
+                    findings.append((sev, cat, abs_p, idx, f"{desc}: {line.strip()[:120]}"))
+                    break
+
+def run_inspection_scan(st, override_root="", depth_override=0, focus_prompt=""):
+    ok, roots, err = _resolve_inspect_roots(st, override_root)
+    if not ok:
+        return False, "", "", "", {}, err
+    safe_focus = _redact_secret(focus_prompt) if focus_prompt else ""
+
+    max_depth = depth_override if depth_override > 0 else (4 if (override_root or st.cwd_explicit) else 3)
+    t0 = time.time()
+    tree_lines = []
+    findings = []
+    stats = {
+        "roots": list(roots),
+        "dirs": 0,
+        "files": 0,
+        "read_files": 0,
+        "skipped_binary": 0,
+        "skipped_large": 0,
+        "skipped_perm": 0,
+        "skipped_unsafe": 0,
+        "timed_out": False,
+    }
+    scanned_paths = []
+    top_fs_entries = []
+    if not override_root and not st.cwd_explicit and os.path.isdir("/"):
+        try:
+            for name in sorted(os.listdir("/"))[:40]:
+                full = "/" + name
+                tag = "[skip-virtual]" if _is_unsafe_inspect_path(full) else ("/" if os.path.isdir(full) else "")
+                top_fs_entries.append(f"/{name}{tag}")
+        except Exception:
+            pass
+
+    def walk_dir(dir_path, prefix, depth):
+        if time.time() - t0 > MAX_INSPECT_SECONDS:
+            stats["timed_out"] = True
+            return
+        if len(tree_lines) >= MAX_TREE_ENTRIES:
+            return
+        try:
+            entries = sorted(os.scandir(dir_path), key=lambda e: (not e.is_dir(follow_symlinks=False), e.name.lower()))
+        except PermissionError:
+            stats["skipped_perm"] += 1
+            tree_lines.append(f"{prefix}[permission denied]")
+            return
+        except OSError:
+            stats["skipped_unsafe"] += 1
+            return
+
+        total_e = len(entries)
+        for i, entry in enumerate(entries):
+            if time.time() - t0 > MAX_INSPECT_SECONDS:
+                stats["timed_out"] = True
+                return
+            if len(tree_lines) >= MAX_TREE_ENTRIES:
+                tree_lines.append(f"{prefix}... [tree capped at {MAX_TREE_ENTRIES} entries]")
+                return
+            is_last = (i == total_e - 1)
+            branch = "└── " if is_last else "├── "
+            child_pref = prefix + ("    " if is_last else "│   ")
+            full_p = entry.path
+            name = entry.name
+
+            try:
+                if entry.is_symlink():
+                    tree_lines.append(f"{prefix}{branch}{name} -> [symlink skipped]")
+                    continue
+                if _is_unsafe_inspect_path(full_p):
+                    stats["skipped_unsafe"] += 1
+                    tree_lines.append(f"{prefix}{branch}{name}/ [unsafe virtual path skipped]")
+                    continue
+                st_info = entry.stat(follow_symlinks=False)
+            except PermissionError:
+                stats["skipped_perm"] += 1
+                tree_lines.append(f"{prefix}{branch}{name} [permission denied]")
+                continue
+            except OSError:
+                stats["skipped_unsafe"] += 1
+                continue
+
+            if stat.S_ISDIR(st_info.st_mode):
+                stats["dirs"] += 1
+                if name in INSPECT_SKIP_DIRS:
+                    tree_lines.append(f"{prefix}{branch}{name}/ [skipped]")
+                    continue
+                tree_lines.append(f"{prefix}{branch}{name}/")
+                if depth < max_depth:
+                    walk_dir(full_p, child_pref, depth + 1)
+            elif stat.S_ISREG(st_info.st_mode):
+                stats["files"] += 1
+                fsize = st_info.st_size
+                mode = stat.S_IMODE(st_info.st_mode)
+                ext = os.path.splitext(name)[1].lower()
+                low_name = name.lower()
+
+                if (mode & stat.S_IWOTH) and (ext in (".sh", ".py", ".env", ".json", ".conf") or low_name in INSPECT_SENSITIVE_NAMES):
+                    findings.append(("HIGH", "PERMISSION", full_p, 0, f"World-writable file (mode {oct(mode)})"))
+                if (low_name in INSPECT_SENSITIVE_NAMES or ext in (".key", ".pem")) and (mode & (stat.S_IRGRP | stat.S_IROTH)):
+                    findings.append(("MEDIUM", "PERMISSION", full_p, 0, f"Sensitive file readable by group/others (mode {oct(mode)})"))
+
+                note = ""
+                if stats["read_files"] < MAX_INSPECT_FILES and (ext in INSPECT_TEXT_EXTS or low_name in INSPECT_SENSITIVE_NAMES or fsize <= 65536):
+                    if fsize > MAX_INSPECT_FILE_BYTES:
+                        stats["skipped_large"] += 1
+                        note = " [large: skipped]"
+                    else:
+                        try:
+                            with open(full_p, "rb") as f:
+                                raw = f.read(MAX_INSPECT_FILE_BYTES)
+                            if b"\x00" in raw[:2048]:
+                                stats["skipped_binary"] += 1
+                                note = " [binary]"
+                            else:
+                                txt = raw.decode("utf-8", errors="replace")
+                                stats["read_files"] += 1
+                                scanned_paths.append(full_p)
+                                _scan_text_content(full_p, txt, findings)
+                        except PermissionError:
+                            stats["skipped_perm"] += 1
+                            note = " [permission denied]"
+                        except Exception:
+                            note = " [read error]"
+                tree_lines.append(f"{prefix}{branch}{name} ({_fmt_bytes(fsize)}){note}")
+            else:
+                stats["skipped_unsafe"] += 1
+                tree_lines.append(f"{prefix}{branch}{name} [special file skipped]")
+
+    for r in roots:
+        tree_lines.append(f"{r}/")
+        stats["dirs"] += 1
+        walk_dir(r, "  ", 1)
+
+    findings.sort(key=lambda x: (INSPECT_SEV_ORDER.get(x[0], 9), x[2], x[3]))
+    sev_counts = {"CRITICAL": 0, "HIGH": 0, "MEDIUM": 0, "LOW": 0}
+    for sev, _, _, _, _ in findings:
+        sev_counts[sev] = sev_counts.get(sev, 0) + 1
+
+    print("")
+    print(dim("╭─ ") + cyan("INSPECTION MODE (-i) • PHONE/DIR TREE") + dim(" ─────────────────────╮"))
+    if safe_focus:
+        print(dim("│ ") + yellow("🎯 Focus: ") + white(safe_focus))
+    for tl in tree_lines[:80]:
+        print(dim("│ ") + white(tl))
+    if len(tree_lines) > 80:
+        print(dim(f"│ ... (+{len(tree_lines) - 80} more entries saved in report)"))
+    print(dim("├─ ") + white_bold("SCAN STATS") + dim(" ──────────────────────────────────────────────────┤"))
+    print(dim("│ ") + green(f"dirs={stats['dirs']}  files={stats['files']}  read={stats['read_files']}") + dim(f"  binary={stats['skipped_binary']}  large={stats['skipped_large']}  perm_skip={stats['skipped_perm']}  unsafe_skip={stats['skipped_unsafe']}"))
+    if findings:
+        print(dim("├─ ") + red_bold(f"AUTOMATED FINDINGS ({len(findings)})") + dim(" ───────────────────────────────────────┤"))
+        for sev, cat, fp, ln, msg_f in findings[:25]:
+            loc = f"{fp}:{ln}" if ln > 0 else fp
+            col = red_bold if sev in ("CRITICAL", "HIGH") else (yellow if sev == "MEDIUM" else dim)
+            print(dim("│ ") + col(f"[{sev}/{cat}] ") + white(loc))
+            print(dim("│   ") + dim(msg_f))
+        if len(findings) > 25:
+            print(dim(f"│ ... (+{len(findings) - 25} more findings saved in report)"))
+    else:
+        print(dim("├─ ") + green_bold("AUTOMATED FINDINGS (0) — clean static scan!"))
+    print(dim("╰──────────────────────────────────────────────────────────────╯"))
+
+    ts_slug = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%d_%H%M%S")
+    report_path = os.path.join(st.tmp_dir, f"tbrowser_inspect_{st.session}_{ts_slug}.md")
+    try:
+        os.makedirs(st.tmp_dir, exist_ok=True)
+        lines_md = [
+            f"# Termux Browser Root Agent Inspection Report (-i)",
+            f"- Timestamp: {now_iso()}",
+            f"- Roots: {', '.join(roots)}",
+            *([f"- Focus Prompt: {safe_focus}"] if safe_focus else []),
+            f"- Stats: dirs={stats['dirs']}, files={stats['files']}, read={stats['read_files']}, binary={stats['skipped_binary']}, large={stats['skipped_large']}, perm_skip={stats['skipped_perm']}, unsafe_skip={stats['skipped_unsafe']}, timed_out={stats['timed_out']}",
+            f"- Findings: CRITICAL={sev_counts['CRITICAL']}, HIGH={sev_counts['HIGH']}, MEDIUM={sev_counts['MEDIUM']}, LOW={sev_counts['LOW']}",
+            "",
+            "## Directory Tree",
+            "```",
+            "\n".join(tree_lines),
+            "```",
+            "",
+            "## Findings",
+        ]
+        if findings:
+            for sev, cat, fp, ln, msg_f in findings:
+                loc = f"{fp}:{ln}" if ln > 0 else fp
+                lines_md.append(f"- **[{sev}/{cat}]** `{loc}` — {msg_f}")
+        else:
+            lines_md.append("- No static bugs, leaks, or syntax errors detected.")
+        with open(report_path, "w", encoding="utf-8") as rf:
+            rf.write("\n".join(lines_md) + "\n")
+        try:
+            os.chmod(report_path, 0o600)
+        except Exception:
+            pass
+    except Exception:
+        report_path = ""
+
+    if report_path:
+        print(dim(f"  📄 Full report saved: {report_path}"), flush=True)
+
+    finding_lines = [
+        f"[{sev}/{cat}] {fp}:{ln} — {msg_f}" if ln > 0 else f"[{sev}/{cat}] {fp} — {msg_f}"
+        for sev, cat, fp, ln, msg_f in findings[:45]
+    ]
+    top_fs_block = ("\nTop-level / snapshot: " + ", ".join(top_fs_entries)) if top_fs_entries else ""
+    tree_block = "\n".join(tree_lines[:220])
+    if len(tree_lines) > 220:
+        tree_block += f"\n... ({len(tree_lines) - 220} more lines in {report_path})"
+    findings_block = "\n".join(finding_lines) if finding_lines else "(0 static findings — still verify critical files manually!)"
+
+    focus_block_line = f"User focus / problem description: {safe_focus}\n" if safe_focus else ""
+    prompt_block = (
+        f"\n\n=== INSPECTION MODE (-i) REAL SCAN DATA ===\n"
+        f"{focus_block_line}"
+        f"Roots scanned: {', '.join(roots)}\n"
+        f"Stats: dirs={stats['dirs']}, files={stats['files']}, read={stats['read_files']}, "
+        f"binary_skipped={stats['skipped_binary']}, large_skipped={stats['skipped_large']}, "
+        f"perm_denied={stats['skipped_perm']}, unsafe_skipped={stats['skipped_unsafe']}, timed_out={stats['timed_out']}\n"
+        f"Findings count: CRITICAL={sev_counts['CRITICAL']}, HIGH={sev_counts['HIGH']}, MEDIUM={sev_counts['MEDIUM']}, LOW={sev_counts['LOW']}\n"
+        f"Report file: {report_path or '(not saved)'}{top_fs_block}\n\n"
+        f"--- TREE ---\n{tree_block}\n--- END TREE ---\n\n"
+        f"--- AUTOMATED FINDINGS ---\n{findings_block}\n--- END FINDINGS ---\n"
+    )
+    compact_tag = f"[Inspection (-i): {stats['dirs']} dirs, {stats['files']} files, {stats['read_files']} read, {len(findings)} findings | report: {report_path or 'n/a'}]"
+    return True, prompt_block, compact_tag, report_path, stats, ""
+
+INSPECT_SYSTEM_ADDON = (
+    "\n\nINSPECTION MODE (-i) PROTOCOL:\n"
+    "1. A REAL filesystem tree and automated static scan (syntax, secret leaks, bugs, flow/resource leaks, crash logs, permissions) have already run.\n"
+    "2. If the user supplied a specific problem/command prompt (via -a \"...\"), PRIORITIZE that focus first: locate the exact file(s), line(s), and root cause of what and where the problem is happening, and correlate with the tree & automated findings.\n"
+    "3. VERIFY every relevant finding with 100% certainty using read_file (never guess or fabricate bugs; skip false positives explicitly).\n"
+    "4. If a critical directory/file was unreadable (permission denied) and matters to the user, check with run_root (respecting approval & Brick-Guard).\n"
+    "5. If NOT in plan-only (--no-exec) mode, FIX every 100% confirmed bug, leak, syntax error, or broken flow using edit_file (surgical diff, auto checkpoint saved for /undo) or write_file, then RE-VERIFY after each fix (e.g. python3 -m py_compile, bash -n, json parse, or running tests).\n"
+    "6. NEVER expose raw API keys/secrets in your output — keep them redacted.\n"
+    "7. End with a clear structured SUMMARY covering: (a) User focus & scope/tree stats, (b) Confirmed bugs/leaks/errors (exact file:line + root cause), (c) False positives/skipped items, (d) Exact fixes applied & post-fix verification, and (e) Any remaining recommendations (remind user /undo restores checkpoints)."
+)
+
+def run_turn(st, prompt, attachments=None, inspect_mode=False, inspect_root="", inspect_depth=0):
     t_start = time.time()
     att_ok, att_block, att_tags, att_err = load_attachments(attachments or [], st.cwd)
     if not att_ok:
@@ -1643,9 +2062,43 @@ def run_turn(st, prompt, attachments=None):
         return 1
     if att_tags:
         print(cyan(f"  📎 Attached ({len(att_tags)}): ") + white(", ".join(att_tags)), flush=True)
-    effective_prompt = prompt.strip() or "Analyze the attached file(s) and help with any issues or key findings."
-    llm_user_content = effective_prompt + att_block
-    history_user_content = effective_prompt + (f"\n[Attached: {', '.join(att_tags)}]" if att_tags else "")
+
+    user_prompt = (prompt or "").strip()
+    insp_block = ""
+    insp_tag = ""
+    insp_stats = {}
+    if inspect_mode:
+        i_ok, insp_block, insp_tag, _insp_rep, insp_stats, i_err = run_inspection_scan(
+            st, override_root=inspect_root, depth_override=inspect_depth, focus_prompt=user_prompt
+        )
+        if not i_ok:
+            print(red_bold(f"[!] {i_err}"), file=sys.stderr)
+            return 1
+
+    default_prompt = (
+        "Perform a complete inspection based on the real tree and scan findings above: "
+        "verify every flagged issue 100% with read_file, safely fix confirmed bugs/leaks/errors "
+        "(unless plan-only), re-verify each fix, and give a crisp structured summary."
+        if inspect_mode else
+        "Analyze the attached file(s) and help with any issues or key findings."
+    )
+    effective_prompt = user_prompt or default_prompt
+    if inspect_mode and user_prompt:
+        llm_user_content = (
+            f"USER INSPECTION FOCUS / PROBLEM REPORT:\n{user_prompt}\n\n"
+            f"Using the real tree and scan findings below, investigate the exact problem reported above first, "
+            f"verify every finding 100% with read_file, safely fix confirmed issues (unless plan-only), "
+            f"re-verify each fix, and deliver a structured summary."
+            + att_block + insp_block
+        )
+    else:
+        llm_user_content = effective_prompt + att_block + insp_block
+    tag_parts = []
+    if att_tags:
+        tag_parts.append(f"[Attached: {', '.join(att_tags)}]")
+    if insp_tag:
+        tag_parts.append(insp_tag)
+    history_user_content = effective_prompt + (("\n" + "\n".join(tag_parts)) if tag_parts else "")
 
     prior_msgs = st.data.get("messages", [])
     summary = str(st.data.get("summary", "")).strip()
@@ -1653,6 +2106,8 @@ def run_turn(st, prompt, attachments=None):
     uid = os.geteuid() if hasattr(os, "geteuid") else -1
 
     sys_content = SYSTEM_PROMPT + f"\nCurrent working directory: {st.cwd}\nProcess uid: {uid}"
+    if inspect_mode:
+        sys_content += INSPECT_SYSTEM_ADDON
     if proj_ctx:
         sys_content += "\n\n" + proj_ctx
     if summary:
@@ -1663,7 +2118,9 @@ def run_turn(st, prompt, attachments=None):
     active_msgs.append({"role": "user", "content": llm_user_content})
 
     executed_digest = []
-    real_exec_counts = {"shell": 0, "root": 0, "file": 0, "other": 0}
+    real_exec_counts = {"shell": 0, "root": 0, "file": 0, "other": (insp_stats.get("read_files", 0) or 1) if inspect_mode else 0}
+    if inspect_mode:
+        executed_digest.append(insp_tag)
     missing_keys = set()
     overloaded_keys = set()
     alt_switched = False
@@ -2108,7 +2565,7 @@ def run_repl(st, initial_attachments=None):
     queued_attachments = list(initial_attachments or [])
     if queued_attachments:
         print(cyan(f"  📎 Queued for next message: ") + white(", ".join(queued_attachments)))
-    print(dim("  Interactive OpenCode REPL ready. Commands: /help /status /attach /detach /model /provider /undo /cd /clear /exit"))
+    print(dim("  Interactive OpenCode REPL ready. Commands: /help /status /inspect /attach /detach /model /provider /undo /cd /clear /exit"))
     while True:
         try:
             line = prompt_interactive(cyan(f"\n[{st.session}] ") + white_bold("❯ "))
@@ -2126,6 +2583,7 @@ def run_repl(st, initial_attachments=None):
         if text == "/help":
             print(white("  /help                Show slash commands"))
             print(white("  /status              Show provider, model, cwd, memory & tokens"))
+            print(white("  /inspect [dir] [msg] Run tree + safe read + bug/leak audit (-i) with optional focus"))
             print(white("  /attach <file>       Attach file to next message (repeatable)"))
             print(white("  /detach              Clear queued attachments"))
             print(white("  /model <id>          Switch active model mid-session"))
@@ -2134,6 +2592,22 @@ def run_repl(st, initial_attachments=None):
             print(white("  /cd <dir>            Change working directory"))
             print(white("  /clear               Reset /tmp memory for this session"))
             print(white("  /exit                Exit REPL"))
+            continue
+        if text == "/inspect" or text.startswith("/inspect "):
+            insp_raw = text[8:].strip()
+            insp_arg = ""
+            insp_prompt = ""
+            if insp_raw:
+                first_tok, _, rest_tok = insp_raw.partition(" ")
+                first_clean = first_tok.strip('"').strip("'")
+                if first_clean and (os.path.isdir(resolve_path(st.cwd, first_clean)) or first_clean.startswith(("/", "./", "../", "~"))):
+                    insp_arg = first_clean
+                    insp_prompt = rest_tok.strip()
+                else:
+                    insp_prompt = insp_raw
+            run_atts = list(queued_attachments)
+            queued_attachments.clear()
+            run_turn(st, insp_prompt, attachments=run_atts, inspect_mode=True, inspect_root=insp_arg, inspect_depth=st.inspect_depth)
             continue
         if text == "/status":
             print(white(f"  provider={st.provider} | model={st.model} | cwd={st.cwd}"))
@@ -2191,18 +2665,18 @@ def main():
     prompt = os.environ.get("TB_RA_PROMPT", "").strip()
     attachments = _parse_attach_env(os.environ.get("TB_RA_ATTACH", ""))
     force_repl = os.environ.get("TB_RA_REPL", "0") == "1"
-    repl_mode = force_repl or (not prompt and not attachments)
+    repl_mode = force_repl or (not prompt and not attachments and not st.inspect_mode)
     uid = os.geteuid() if hasattr(os, "geteuid") else -1
 
-    print_header(st.provider, st.model, st.cwd, uid, st.session, st.hist_path, st.auto_yes, st.auto_root, st.no_exec, bool(st.alt_api_key), repl_mode)
+    print_header(st.provider, st.model, st.cwd, uid, st.session, st.hist_path, st.auto_yes, st.auto_root, st.no_exec, bool(st.alt_api_key), repl_mode, inspect_mode=st.inspect_mode)
 
     if repl_mode:
         if not prompt and not attachments and not sys.stdin.isatty():
             # Allow piped one-shot or graceful hint in non-TTY
-            print(white("Usage: tbrowser -r -a \"<prompt>\" [--attach <file>] [--yes-all] [--provider gemini|groq] [--model <id>] [--session <name>] [--cwd <dir>] [--steps <n>] [--no-exec] [--new]"))
+            print(white("Usage: tbrowser -r [-i] [-a \"<prompt>\"] [--attach <file>] [--inspect-root <dir>] [--yes-all] [--provider gemini|groq] [--model <id>] [--session <name>] [--cwd <dir>] [--steps <n>] [--no-exec] [--new]"))
             sys.exit(1)
         sys.exit(run_repl(st, initial_attachments=attachments))
-    sys.exit(run_turn(st, prompt, attachments=attachments))
+    sys.exit(run_turn(st, prompt, attachments=attachments, inspect_mode=st.inspect_mode, inspect_root=st.inspect_root, inspect_depth=st.inspect_depth))
 
 if __name__ == "__main__":
     main()
@@ -2213,8 +2687,11 @@ TBROOTAGENTPY
 
     fun generateRootAgentCaseBlock(): String {
         return """    # ===== [22] Standalone OpenCode Root Agent ULTRA (0% tbrowser server!) =====
-    -r|--root-agent|-ra)
-        _tb_run_root_agent "${'$'}@"
+    -r|--root-agent|-ra|-ri|-ria|-rai)
+        case "${'$'}cmd" in
+            -ri|-ria|-rai) _tb_run_root_agent -i "${'$'}@" ;;
+            *) _tb_run_root_agent "${'$'}@" ;;
+        esac
         exit ${'$'}?
         ;;
 """

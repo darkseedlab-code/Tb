@@ -1089,4 +1089,354 @@ sys.exit(p.returncode or 0)
             dir.deleteRecursively()
         }
     }
+
+    @Test
+    fun inspectionMode_buildsTreeDetectsIssuesRedactsSecretsAndVerifiesFixes() {
+        val dir = Files.createTempDirectory("tb_inspect_test_").toFile()
+        val workspace = File(dir, "phone_ws").apply { mkdirs() }
+        val tmpDir = File(dir, "tmp").apply { mkdirs() }
+        val fakeSecret = "gsk_" + "x".repeat(28)
+
+        val brokenPy = File(workspace, "broken.py").apply {
+            writeText(
+                "import subprocess\n" +
+                    "def run_it(\n" +
+                    "    subprocess.run(\"ls\", shell=True)\n" +
+                    "    try:\n" +
+                    "        pass\n" +
+                    "    except:\n" +
+                    "        pass\n",
+                StandardCharsets.UTF_8,
+            )
+        }
+        val badJson = File(workspace, "bad.json").apply {
+            writeText("{\"broken\": [1, 2, }", StandardCharsets.UTF_8)
+        }
+        val leakySh = File(workspace, "leaky.sh").apply {
+            writeText("#!/usr/bin/env bash\nexport API_KEY=\"$fakeSecret\"\necho ok\n", StandardCharsets.UTF_8)
+        }
+        val envFile = File(workspace, ".env").apply {
+            writeText("APP_MODE=debug\n", StandardCharsets.UTF_8)
+        }
+        File(workspace, "binary.bin").writeBytes(byteArrayOf(0x00, 0x01, 0x02, 0x7f, 0x00, 0x41))
+        try {
+            Files.setPosixFilePermissions(
+                leakySh.toPath(),
+                java.nio.file.attribute.PosixFilePermissions.fromString("rwxrwxrwx"),
+            )
+            Files.setPosixFilePermissions(
+                envFile.toPath(),
+                java.nio.file.attribute.PosixFilePermissions.fromString("rw-r--r--"),
+            )
+        } catch (_: Exception) {
+            // Non-POSIX FS fallback
+        }
+        val symlinkCreated = try {
+            Files.createSymbolicLink(File(workspace, "link_to_env").toPath(), envFile.toPath())
+            true
+        } catch (_: Exception) {
+            false
+        }
+
+        fun jEsc(s: String): String =
+            "\"" + s.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n") + "\""
+        val reqCount = AtomicInteger(0)
+        val seenBodies = CopyOnWriteArrayList<String>()
+        val readArgsJson = "{\"path\":${jEsc(brokenPy.absolutePath)}}"
+        val editArgsJson = "{\"path\":${jEsc(brokenPy.absolutePath)}," +
+            "\"old_text\":${jEsc("def run_it(\n    subprocess.run(\"ls\", shell=True)\n    try:\n        pass\n    except:\n        pass")}," +
+            "\"new_text\":${jEsc("def run_it():\n    subprocess.run([\"ls\"], check=False)\n    try:\n        pass\n    except OSError:\n        pass")}}"
+
+        val llmServer = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        val llmPort = llmServer.address.port
+        llmServer.createContext("/v1beta/openai/chat/completions") { ex ->
+            val body = ex.requestBody.bufferedReader(StandardCharsets.UTF_8).readText()
+            seenBodies.add(body)
+            val n = reqCount.incrementAndGet()
+            val respJson = when (n) {
+                1 -> """{"choices":[{"message":{"role":"assistant","content":null,"tool_calls":[{"id":"call_1","type":"function","function":{"name":"read_file","arguments":${jEsc(readArgsJson)}}}]}}]}"""
+                2 -> """{"choices":[{"message":{"role":"assistant","content":null,"tool_calls":[{"id":"call_2","type":"function","function":{"name":"edit_file","arguments":${jEsc(editArgsJson)}}}]}}]}"""
+                else -> """{"choices":[{"message":{"role":"assistant","content":"SUMMARY: Verified findings with read_file, fixed broken.py, and kept secrets redacted."}}]}"""
+            }
+            val bytes = respJson.toByteArray(StandardCharsets.UTF_8)
+            ex.responseHeaders.add("Content-Type", "application/json")
+            ex.sendResponseHeaders(200, bytes.size.toLong())
+            ex.responseBody.use { it.write(bytes) }
+        }
+        llmServer.start()
+
+        try {
+            val scriptFile = writeScript(dir)
+            val envMap = mapOf(
+                "GEMINI_API_KEY" to "AQ_test_inspect_123456",
+                "GEMINI_API_BASE" to "http://127.0.0.1:$llmPort/v1beta/openai",
+                "GEMINI_MODEL" to "gemini-4-hydrogen",
+                "TBROWSER_AGENT_TMP" to tmpDir.absolutePath,
+                "TBROWSER_AGENT_CONF" to File(dir, "missing.env").absolutePath,
+            )
+
+            // 1. Full -i run with auto-fix
+            val p1 = ProcessBuilder(
+                "bash", scriptFile.absolutePath,
+                "-r", "-i", "--yes-all",
+                "--cwd", workspace.absolutePath,
+                "--session", "insp_test",
+                "--gemini",
+            ).redirectErrorStream(true).apply { environment().putAll(envMap) }.start()
+            val out1 = p1.inputStream.bufferedReader(StandardCharsets.UTF_8).readText()
+            assertEquals("Inspection mode failed:\n$out1", 0, p1.waitFor())
+            assertTrue("Expected INSPECT (-i) header:\n$out1", out1.contains("INSPECT (-i)"))
+            assertTrue("Expected tree header:\n$out1", out1.contains("PHONE/DIR TREE"))
+            assertTrue("Expected automated findings:\n$out1", out1.contains("AUTOMATED FINDINGS"))
+            assertTrue("Expected Python syntax error:\n$out1", out1.contains("SyntaxError"))
+            assertTrue("Expected JSON parse error:\n$out1", out1.contains("JSON parse error"))
+            assertTrue("Expected world-writable finding:\n$out1", out1.contains("World-writable") || out1.contains("PERMISSION"))
+            assertTrue("Expected binary skip marker:\n$out1", out1.contains("[binary]"))
+            if (symlinkCreated) {
+                assertTrue("Expected symlink skip marker:\n$out1", out1.contains("[symlink skipped]"))
+            }
+            assertFalse("Raw secret MUST NOT leak to stdout:\n$out1", out1.contains(fakeSecret))
+            assertTrue("Expected redacted marker in stdout:\n$out1", out1.contains("****REDACTED****"))
+
+            // Verify LLM request got scan data with redacted secrets
+            val firstReq = seenBodies[0]
+            assertTrue("LLM prompt missing scan header", firstReq.contains("INSPECTION MODE (-i) REAL SCAN DATA"))
+            assertTrue("LLM prompt missing broken.py", firstReq.contains("broken.py"))
+            assertTrue("LLM prompt missing bad.json", firstReq.contains(badJson.name))
+            assertFalse("Raw secret MUST NOT leak to LLM payload", firstReq.contains(fakeSecret))
+
+            // Verify chmod 600 report saved and redacted
+            val reports = tmpDir.listFiles { f -> f.name.startsWith("tbrowser_inspect_insp_test_") && f.name.endsWith(".md") }
+            assertTrue("Expected saved inspection report in $tmpDir", reports != null && reports.isNotEmpty())
+            val reportFile = reports!!.first()
+            val reportTxt = reportFile.readText(StandardCharsets.UTF_8)
+            assertFalse("Raw secret MUST NOT leak to saved report", reportTxt.contains(fakeSecret))
+            assertTrue("Report should contain Directory Tree", reportTxt.contains("## Directory Tree"))
+            try {
+                val perms = Files.getPosixFilePermissions(reportFile.toPath())
+                assertEquals("rw-------", java.nio.file.attribute.PosixFilePermissions.toString(perms))
+            } catch (_: Exception) {
+                // Non-POSIX fallback
+            }
+
+            // Verify compact tag in history without raw secret
+            val histTxt = File(tmpDir, "tbrowser_root_agent_history_insp_test.json").readText(StandardCharsets.UTF_8)
+            assertTrue("Expected compact inspection tag in history", histTxt.contains("[Inspection (-i):"))
+            assertFalse("Raw secret MUST NOT leak to history", histTxt.contains(fakeSecret))
+
+            // Verify broken.py was actually fixed on disk
+            val fixedPy = brokenPy.readText(StandardCharsets.UTF_8)
+            assertTrue("Expected broken.py to be fixed:\n$fixedPy", fixedPy.contains("def run_it():") && fixedPy.contains("except OSError:"))
+
+            // 2. Refuse unsafe virtual/kernel path (/proc)
+            val pProc = ProcessBuilder(
+                "bash", scriptFile.absolutePath,
+                "-r", "-i", "--inspect-root", "/proc",
+                "--yes-all", "--session", "insp_proc", "--gemini",
+            ).redirectErrorStream(true).apply { environment().putAll(envMap) }.start()
+            val outProc = pProc.inputStream.bufferedReader(StandardCharsets.UTF_8).readText()
+            assertEquals("Expected exit 1 on /proc", 1, pProc.waitFor())
+            assertTrue("Expected unsafe path error:\n$outProc", outProc.contains("Refusing unsafe virtual/kernel path"))
+
+            // 3. Refuse missing root
+            val pMiss = ProcessBuilder(
+                "bash", scriptFile.absolutePath,
+                "-r", "-i", "--inspect-root", File(dir, "does_not_exist_dir").absolutePath,
+                "--yes-all", "--session", "insp_miss", "--gemini",
+            ).redirectErrorStream(true).apply { environment().putAll(envMap) }.start()
+            val outMiss = pMiss.inputStream.bufferedReader(StandardCharsets.UTF_8).readText()
+            assertEquals("Expected exit 1 on missing root", 1, pMiss.waitFor())
+            assertTrue("Expected missing root error:\n$outMiss", outMiss.contains("Inspection root not found"))
+
+            // 4. Plan-only (--no-exec) must NOT edit files
+            val planFile = File(workspace, "plan_target.py").apply {
+                writeText("def nope(\n    pass\n", StandardCharsets.UTF_8)
+            }
+            val origPlanContent = planFile.readText(StandardCharsets.UTF_8)
+            val pPlan = ProcessBuilder(
+                "bash", scriptFile.absolutePath,
+                "-r", "-i", "--no-exec",
+                "--cwd", workspace.absolutePath,
+                "--session", "insp_plan", "--gemini",
+            ).redirectErrorStream(true).apply { environment().putAll(envMap) }.start()
+            val outPlan = pPlan.inputStream.bufferedReader(StandardCharsets.UTF_8).readText()
+            assertEquals("Plan-only inspection failed:\n$outPlan", 0, pPlan.waitFor())
+            assertTrue("Expected PLAN-ONLY mode:\n$outPlan", outPlan.contains("PLAN-ONLY"))
+            assertEquals("Plan-only must not modify files", origPlanContent, planFile.readText(StandardCharsets.UTF_8))
+        } finally {
+            llmServer.stop(0)
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun inspectionMode_withPromptAndCombinedFlagsWorksEndToEnd() {
+        // Ensure combined root-inspection flags are never leaked into browser agent allowlist
+        val cmds = TermuxCliScriptGenerator.extractAllTopLevelCommands()
+        assertFalse("'-ri' must not be in browser agent allowlist", "-ri" in cmds)
+        assertFalse("'-ria' must not be in browser agent allowlist", "-ria" in cmds)
+        assertFalse("'-rai' must not be in browser agent allowlist", "-rai" in cmds)
+
+        val dir = Files.createTempDirectory("tb_insp_prompt_test_").toFile()
+        val workspace = File(dir, "app_ws").apply { mkdirs() }
+        val tmpDir = File(dir, "tmp").apply { mkdirs() }
+        val secretInPrompt = "AIza" + "B".repeat(35)
+
+        val authPy = File(workspace, "auth.py").apply {
+            writeText("def login(tok):\n    return tok == \"hardcoded_secret_value_123\"\n", StandardCharsets.UTF_8)
+        }
+        val extraLog = File(workspace, "crash.log").apply {
+            writeText("FATAL EXCEPTION: main\nNullPointerException at auth.py:2\n", StandardCharsets.UTF_8)
+        }
+
+        val seenBodies = CopyOnWriteArrayList<String>()
+        val reqCount = AtomicInteger(0)
+        fun jEsc(s: String): String =
+            "\"" + s.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n") + "\""
+        val readArgs = "{\"path\":${jEsc(authPy.absolutePath)}}"
+        val editArgs = "{\"path\":${jEsc(authPy.absolutePath)}," +
+            "\"old_text\":${jEsc("return tok == \"hardcoded_secret_value_123\"")}," +
+            "\"new_text\":${jEsc("import os\n    return tok == os.environ.get(\"AUTH_TOKEN\", \"\")")}}"
+
+        val llmServer = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        val llmPort = llmServer.address.port
+        llmServer.createContext("/v1beta/openai/chat/completions") { ex ->
+            val body = ex.requestBody.bufferedReader(StandardCharsets.UTF_8).readText()
+            seenBodies.add(body)
+            val idx = reqCount.incrementAndGet()
+            val respJson = if (idx == 1) {
+                """{"choices":[{"message":{"role":"assistant","content":null,"tool_calls":[{"id":"c1","type":"function","function":{"name":"read_file","arguments":${jEsc(readArgs)}}}]}}]}"""
+            } else if (idx == 2) {
+                """{"choices":[{"message":{"role":"assistant","content":null,"tool_calls":[{"id":"c2","type":"function","function":{"name":"edit_file","arguments":${jEsc(editArgs)}}}]}}]}"""
+            } else {
+                """{"choices":[{"message":{"role":"assistant","content":"SUMMARY: Focused on user prompt, verified auth.py:2, fixed secret comparison, and kept secrets redacted."}}]}"""
+            }
+            val bytes = respJson.toByteArray(StandardCharsets.UTF_8)
+            ex.responseHeaders.add("Content-Type", "application/json")
+            ex.sendResponseHeaders(200, bytes.size.toLong())
+            ex.responseBody.use { it.write(bytes) }
+        }
+        llmServer.start()
+
+        try {
+            val scriptFile = writeScript(dir)
+            val envMap = mapOf(
+                "GEMINI_API_KEY" to "AQ_test_insp_prompt_123456",
+                "GEMINI_API_BASE" to "http://127.0.0.1:$llmPort/v1beta/openai",
+                "GEMINI_MODEL" to "gemini-4-hydrogen",
+                "TBROWSER_AGENT_TMP" to tmpDir.absolutePath,
+                "TBROWSER_AGENT_CONF" to File(dir, "missing.env").absolutePath,
+            )
+
+            // 1. Exact requested syntax: tbrowser -r -i -a "commands prompts" --yes-all (+ --attach combo + secret redaction in prompt)
+            val focusPrompt = "bhai auth.py me login fail aur $secretInPrompt leak check karo"
+            val pMain = ProcessBuilder(
+                "bash", scriptFile.absolutePath,
+                "-r", "-i", "-a", focusPrompt,
+                "--attach", extraLog.absolutePath,
+                "--yes-all",
+                "--cwd", workspace.absolutePath,
+                "--session", "insp_prompt_main",
+                "--gemini",
+            ).redirectErrorStream(true).apply { environment().putAll(envMap) }.start()
+            val outMain = pMain.inputStream.bufferedReader(StandardCharsets.UTF_8).readText()
+            assertEquals("tbrowser -r -i -a failed:\n$outMain", 0, pMain.waitFor())
+            assertTrue("Expected INSPECT (-i) header:\n$outMain", outMain.contains("INSPECT (-i)"))
+            assertTrue("Expected Focus banner:\n$outMain", outMain.contains("Focus:"))
+            assertTrue("Expected Attached (1) banner:\n$outMain", outMain.contains("Attached (1)"))
+            assertTrue("Expected redacted marker in Focus banner:\n$outMain", outMain.contains("****REDACTED****"))
+            assertFalse("Raw secret from prompt MUST NOT leak to stdout:\n$outMain", outMain.contains(secretInPrompt))
+
+            val firstPayload = seenBodies[0]
+            assertTrue("LLM prompt missing focus wrapper", firstPayload.contains("USER INSPECTION FOCUS / PROBLEM REPORT:"))
+            assertTrue("LLM prompt missing scan data focus line", firstPayload.contains("User focus / problem description:"))
+            assertTrue("LLM system addon should prioritize user focus", firstPayload.contains("PRIORITIZE that focus first"))
+            assertTrue("LLM prompt missing attached crash log", firstPayload.contains("FATAL EXCEPTION: main"))
+            assertTrue("LLM prompt missing auth.py in tree", firstPayload.contains("auth.py"))
+
+            val mainReports = tmpDir.listFiles { f -> f.name.startsWith("tbrowser_inspect_insp_prompt_main_") && f.name.endsWith(".md") }
+            assertTrue("Expected saved report for insp_prompt_main", mainReports != null && mainReports.isNotEmpty())
+            val reportTxt = mainReports!!.first().readText(StandardCharsets.UTF_8)
+            assertTrue("Report should record Focus Prompt", reportTxt.contains("- Focus Prompt:"))
+            assertFalse("Raw secret from prompt MUST NOT leak into report", reportTxt.contains(secretInPrompt))
+
+            val histTxt = File(tmpDir, "tbrowser_root_agent_history_insp_prompt_main.json").readText(StandardCharsets.UTF_8)
+            assertTrue("History should keep compact inspection tag", histTxt.contains("[Inspection (-i):"))
+            assertTrue("History should keep compact attachment tag", histTxt.contains("[Attached: crash.log"))
+            assertTrue("auth.py should be fixed on disk", authPy.readText(StandardCharsets.UTF_8).contains("os.environ.get(\"AUTH_TOKEN\""))
+
+            // 2. Permutations: (-r -a ... -i), (-r -ia ...), (-ri -a ...), (-ria ...)
+            val combos = listOf(
+                listOf("-r", "-a", "check crash.log error", "-i", "--yes-all"),
+                listOf("-r", "-ia", "check auth.py flow", "--yes-all"),
+                listOf("-ri", "-a", "check permissions in ws", "--yes-all"),
+                listOf("-ria", "check all bugs quickly", "--yes-all"),
+            )
+            combos.forEachIndexed { i, flags ->
+                val sess = "insp_combo_$i"
+                val proc = ProcessBuilder(
+                    listOf("bash", scriptFile.absolutePath) + flags + listOf("--cwd", workspace.absolutePath, "--session", sess, "--gemini"),
+                ).redirectErrorStream(true).apply { environment().putAll(envMap) }.start()
+                val out = proc.inputStream.bufferedReader(StandardCharsets.UTF_8).readText()
+                assertEquals("Combo $flags failed:\n$out", 0, proc.waitFor())
+                assertTrue("Combo $flags missing INSPECT (-i):\n$out", out.contains("INSPECT (-i)"))
+                assertTrue("Combo $flags missing Focus banner:\n$out", out.contains("Focus:"))
+                assertTrue("Combo $flags missing tree header:\n$out", out.contains("PHONE/DIR TREE"))
+            }
+
+            // 3. REPL /inspect <dir> <prompt> AND /inspect <prompt> over a real interactive PTY
+            val replPtyDriver = """
+import fcntl, os, pty, select, subprocess, sys, termios, time
+master, slave = pty.openpty()
+env = os.environ.copy()
+def _setup_ctty():
+    os.setsid()
+    fcntl.ioctl(slave, termios.TIOCSCTTY, 0)
+p = subprocess.Popen(
+    ["bash", sys.argv[1], "-r", "--repl", "--yes-all", "--cwd", sys.argv[2], "--session", "insp_repl", "--gemini"],
+    stdin=slave, stdout=slave, stderr=slave, env=env, close_fds=True, preexec_fn=_setup_ctty
+)
+os.close(slave)
+buf = b""
+cmds = [
+    (f"/inspect {sys.argv[2]} find auth bug\n").encode(),
+    b"/inspect check crash log only\n",
+    b"/exit\n",
+]
+cmd_idx = 0
+deadline = time.time() + 25
+while time.time() < deadline:
+    r, _, _ = select.select([master], [], [], 0.2)
+    if r:
+        try:
+            chunk = os.read(master, 4096)
+        except OSError:
+            break
+        if not chunk:
+            break
+        buf += chunk
+        prompt_count = buf.count(b"[insp_repl]")
+        if cmd_idx < len(cmds) and prompt_count > cmd_idx:
+            os.write(master, cmds[cmd_idx])
+            cmd_idx += 1
+    elif p.poll() is not None:
+        break
+p.wait(timeout=5)
+os.close(master)
+sys.stdout.buffer.write(buf)
+sys.exit(p.returncode or 0)
+""".trimIndent()
+            val replProc = ProcessBuilder("python3", "-c", replPtyDriver, scriptFile.absolutePath, workspace.absolutePath)
+                .redirectErrorStream(true)
+                .apply { environment().putAll(envMap) }
+                .start()
+            val replOut = replProc.inputStream.bufferedReader(StandardCharsets.UTF_8).readText()
+            assertEquals("REPL /inspect failed:\n$replOut", 0, replProc.waitFor())
+            assertTrue("REPL /inspect <dir> <prompt> missing focus:\n$replOut", replOut.contains("Focus:") && replOut.contains("find auth bug"))
+            assertTrue("REPL /inspect <prompt> missing focus:\n$replOut", replOut.contains("check crash log only"))
+        } finally {
+            llmServer.stop(0)
+            dir.deleteRecursively()
+        }
+    }
 }
