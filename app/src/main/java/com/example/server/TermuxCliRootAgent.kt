@@ -35,6 +35,7 @@ object TermuxCliRootAgent {
     echo "      --repl                        Force interactive chat REPL mode"
     echo "      --no-exec | --plan            Preview actions & diffs without executing"
     echo "      --new | --fresh               Reset root agent /tmp session memory"
+    echo "      --think | --no-think          Show live Thinking -> Act -> Observe -> Verify loop (default: ON)"
     echo "      -i | --inspect                Phone/dir tree + safe read + bug/leak/error scan, verify, fix & summary"
     echo "      -r -i -a \"<problem>\" --yes-all  Targeted inspection focused on your prompt/problem + auto-fix"
     echo "      --inspect-root <dir>          Custom root directory for -i inspection scan"
@@ -124,6 +125,7 @@ _tb_run_root_agent() {
     local _ra_noexec="0"
     local _ra_new="0"
     local _ra_repl="0"
+    local _ra_think="1"
     local _ra_inspect="0"
     local _ra_inspect_root=""
     local _ra_inspect_depth="0"
@@ -182,6 +184,8 @@ _tb_run_root_agent() {
             --no-exec|--plan) _ra_noexec="1"; shift ;;
             --new|--fresh) _ra_new="1"; shift ;;
             --repl|--chat) _ra_repl="1"; shift ;;
+            --think|--show-thinking) _ra_think="1"; shift ;;
+            --no-think|--quiet-think) _ra_think="0"; shift ;;
             --)
                 shift
                 while [ ${d}# -gt 0 ]; do
@@ -264,6 +268,7 @@ _tb_run_root_agent() {
     TB_RA_NOEXEC="${d}_ra_noexec" \
     TB_RA_NEW="${d}_ra_new" \
     TB_RA_REPL="${d}_ra_repl" \
+    TB_RA_THINK="${d}_ra_think" \
     TB_RA_INSPECT="${d}_ra_inspect" \
     TB_RA_INSPECT_ROOT="${d}_ra_inspect_root" \
     TB_RA_INSPECT_DEPTH="${d}_ra_inspect_depth" \
@@ -348,15 +353,19 @@ SYSTEM_PROMPT = (
     "- glob_files: Find files by wildcard glob pattern (e.g. '**/*.kt', '*.py').\n"
     "- fetch_url: Lightweight HTTP GET/HEAD reader for docs/APIs (port 8765 blocked).\n"
     "- undo_last_edit: Restore the most recent file write/edit checkpoint.\n"
-    "CRITICAL RULES:\n"
-    "1. When the user pastes shell commands or asks you to run/install/download/merge/fix/check/create anything, ALWAYS invoke the real tool immediately — NEVER just describe doing it!\n"
-    "2. NEVER fabricate command outputs, file sizes, exit codes, or '[Actions this turn: ...]' text. If you did not receive a tool response with EXIT_CODE, the command did NOT run.\n"
-    "3. Prefer run_shell for Termux user-space tasks (pkg install, java, curl, Download folder) and run_root for /data/data, /system, pm install, or root-only ops.\n"
-    "4. Never hide su/sudo/doas inside run_shell; call run_root directly.\n"
-    "5. Run ONE clean logical command per run_shell call (or separate with ' && ' / newlines). If the user pasted squashed tokens like '-ycurl', '.jarcd', 'Downloadjava', or '.apkls', split them cleanly — NEVER pass squashed commands!\n"
-    "6. Before running 'pkg update' or 'pkg install <pkg>', ALWAYS check if the tools already exist first (e.g. 'command -v java curl'). If apt/dpkg reports a lock conflict (PID holding lock), DO NOT retry pkg blindly — report the PID or proceed with already-installed tools.\n"
-    "7. If a URL returns HTTP 451 (DMCA/legal takedown) or repeated 404, DO NOT keep retrying the same URL — switch immediately to an alternative source/mirror or explain clearly to the user.\n"
-    "8. Verify results from actual tool output and report concisely in plain text."
+    "CRITICAL ENGINEERING & THINKING PROTOCOL (MANDATORY ON EVERY STEP):\n"
+    "1. THINK BEFORE EVERY ACTION: Always begin EVERY step with a short <think>...</think> block (2-5 concise lines) covering:\n"
+    "   - Goal: What the user ACTUALLY asked for (exact feature/target — never swap it for an unrelated toy/menu script!).\n"
+    "   - Facts: What files/tools/project exist right now (if the user says 'isme' or 'app me' and cwd has no project repo, locate it first or tell them clearly!).\n"
+    "   - Next step: The exact single tool call you are running and WHY.\n"
+    "   - Verify plan: How you will prove it actually works after running.\n"
+    "2. OBSERVE AFTER EVERY COMMAND: Carefully read EXIT_CODE, OUTPUT, and any AUTO_SYNTAX_CHECK message. In your NEXT <think>...</think> block, explicitly note what succeeded, what failed, or what tool was MISSING (e.g. if 'command -v' did NOT return 'screenrecord', NEVER write a script that calls 'screenrecord'!).\n"
+    "3. ONE DEPENDENT STEP AT A TIME: When the next command depends on the previous result, execute ONE tool call per step so you can observe its output and re-think cleanly before continuing.\n"
+    "4. REAL EXECUTION ONLY: When the user asks to run/install/download/merge/fix/check/create/implement anything, ALWAYS invoke real tools immediately. NEVER fabricate outputs, file sizes, exit codes, or '[Actions this turn: ...]'.\n"
+    "5. MANDATORY SELF-VERIFICATION: After creating or editing ANY script/code/config (.sh, .py, .json, .xml, etc.), ALWAYS verify it (e.g. 'bash -n', 'python3 -m py_compile', real dry-run) and fix EVERY error before claiming it is implemented!\n"
+    "6. HONOR EXISTING CONSTRAINTS: Prefer run_shell for Termux user-space tasks and run_root for /data/data, /system, pm install, or root-only ops. Never hide su/sudo/doas inside run_shell; call run_root directly.\n"
+    "7. CLEAN COMMANDS: One clean logical command per run_shell call (no squashed tokens like '-ycurl', '.jarcd', '.apkls'). Check 'command -v <tool>' before 'pkg install'. Never retry apt locks or HTTP 451 URLs blindly.\n"
+    "8. HONEST FINAL SUMMARY: Report concisely in plain text what ACTUALLY ran, what was verified, and any limitation or missing tool/permission."
 )
 
 TOOLS = [
@@ -746,7 +755,7 @@ def load_project_context(cwd):
             pass
     return "\n\n".join(parts)
 
-def print_header(provider, model, cwd, uid, session, hist_path, auto_yes, auto_root, no_exec, has_alt, repl_mode, inspect_mode=False):
+def print_header(provider, model, cwd, uid, session, hist_path, auto_yes, auto_root, no_exec, has_alt, repl_mode, inspect_mode=False, show_thinking=True):
     if inspect_mode:
         suffix = "PLAN-ONLY" if no_exec else ("AUTO-ALL" if auto_root else ("AUTO-FIX" if auto_yes else "VERIFY"))
         mode = f"INSPECT (-i) | {suffix}"
@@ -766,14 +775,25 @@ def print_header(provider, model, cwd, uid, session, hist_path, auto_yes, auto_r
     print(dim("│ ") + dim("provider: ") + white(provider) + dim("  model: ") + white(model) + dim("  failover: ") + cyan(failover))
     print(dim("│ ") + dim("cwd: ") + white(cwd) + dim("  uid: ") + (red_bold(str(uid)) if uid == 0 else green(str(uid))) + dim("  mode: ") + white(mode))
     print(dim("│ ") + dim("session: ") + white(session) + dim("  memory: ") + dim(hist_path))
-    print(dim("│ ") + dim("tools: ") + cyan("10 OpenCode tools") + dim(" | ") + white("AI") + dim(" / ") + green("shell") + dim(" / ") + red_bold("root"))
+    print(dim("│ ") + dim("tools: ") + cyan("10 OpenCode tools") + dim(" | ") + white("AI") + dim(" / ") + green("shell") + dim(" / ") + red_bold("root") + dim(" | ") + cyan("think: " + ("ON" if show_thinking else "OFF")))
+    if "lite" in (model or "").lower():
+        print(dim("│ ") + yellow("tip: ") + dim("lite model active — use '--model gemini-4-hydrogen' for deeper coding"))
     print(dim("╰──────────────────────────────────────────────────────────────╯"))
 
-def print_ai_thinking(text):
-    if not text:
+def print_ai_thinking(text, step_label="", tag="THINKING", show=True):
+    if not show or not text:
         return
-    for line in text.splitlines():
-        print(white(f"  💭 {line}"))
+    clean_lines = [ln for ln in text.splitlines() if ln.strip()]
+    if not clean_lines:
+        return
+    hdr = f"💭 {tag}" + (f" [{step_label}]" if step_label else "")
+    print("")
+    print(dim("╭─ ") + cyan(hdr) + dim(" ───────────────────────────────────────────────╮"))
+    for line in clean_lines[:24]:
+        print(white(f"│  {line}"))
+    if len(clean_lines) > 24:
+        print(dim(f"│  ... (+{len(clean_lines) - 24} more thinking lines)"))
+    print(dim("╰──────────────────────────────────────────────────────────────╯"), flush=True)
 
 def print_ai_output(text):
     print("")
@@ -1398,7 +1418,14 @@ def tool_edit_file(cwd, args, tmp_dir, session):
         return False, f"Permission denied reading {path}", None
     count = src.count(old_text)
     if count == 0:
-        return False, f"old_text not found in {path}", None
+        first_old = next((ln.strip() for ln in old_text.splitlines() if ln.strip()), "")
+        hint = ""
+        if first_old:
+            src_lines = [ln.strip() for ln in src.splitlines() if ln.strip()]
+            near = difflib.get_close_matches(first_old, src_lines, n=1, cutoff=0.45)
+            if near:
+                hint = f" Closest line: '{near[0][:100]}'. Read file with read_file and retry exact match."
+        return False, f"old_text not found in {path}.{hint}", None
     if count > 1:
         return False, f"old_text matched {count} times in {path}; provide more context for a unique match.", None
     save_backup_checkpoint(tmp_dir, session, path)
@@ -1563,6 +1590,7 @@ class AgentState:
         self.auto_root = os.environ.get("TB_RA_YES_ROOT", "0") == "1"
         self.no_exec = os.environ.get("TB_RA_NOEXEC", "0") == "1"
         self.reset = os.environ.get("TB_RA_NEW", "0") == "1"
+        self.show_thinking = os.environ.get("TB_RA_THINK", "1") != "0"
         self.cwd_explicit = os.environ.get("TB_RA_CWD_EXPLICIT", "0") == "1"
         self.inspect_mode = os.environ.get("TB_RA_INSPECT", "0") == "1"
         self.inspect_root = os.environ.get("TB_RA_INSPECT_ROOT", "").strip()
@@ -1790,6 +1818,39 @@ def _check_file_syntax(abs_p, ext, text):
         except Exception:
             pass
     return issues
+
+AUTO_VERIFY_EXTS = {".py", ".sh", ".bash", ".json", ".xml"}
+_SHELL_REDIRECT_RE = re.compile(r"(?:cat\s+<<-?\s*['\"]?[A-Za-z_][A-Za-z0-9_]*['\"]?\s*>+|(?<![2&])>{1,2})\s*(['\"]?)([^\s;&|<>'\"]+\.(?:sh|bash|py|json|xml))\1")
+
+def _extract_redirect_targets(cmd_str, cwd):
+    targets = []
+    seen = set()
+    for m in _SHELL_REDIRECT_RE.finditer(cmd_str or ""):
+        raw_p = m.group(2).strip()
+        if not raw_p or raw_p.startswith("/dev/"):
+            continue
+        abs_p = resolve_path(cwd, raw_p)
+        if abs_p not in seen:
+            seen.add(abs_p)
+            targets.append(abs_p)
+    return targets
+
+def _auto_verify_file(abs_p):
+    ext = os.path.splitext(abs_p)[1].lower()
+    if ext not in AUTO_VERIFY_EXTS or not os.path.isfile(abs_p):
+        return True, ""
+    try:
+        if os.path.getsize(abs_p) > MAX_INSPECT_FILE_BYTES:
+            return True, ""
+        with open(abs_p, "r", encoding="utf-8", errors="replace") as f:
+            txt = f.read()
+    except Exception:
+        return True, ""
+    issues = _check_file_syntax(abs_p, ext, txt)
+    if not issues:
+        return True, ""
+    sev, cat, fp, ln, msg_i = issues[0]
+    return False, f"{fp}:{ln} — {msg_i}"
 
 def _scan_text_content(abs_p, text, findings):
     ext = os.path.splitext(abs_p)[1].lower()
@@ -2131,6 +2192,9 @@ def run_turn(st, prompt, attachments=None, inspect_mode=False, inspect_root="", 
     final_answer = ""
     aborted = False
     fake_retries = 0
+    syntax_retries = 0
+    pending_syntax_errors = {}
+    last_tool_note = ""
     next_tool_choice = "auto"
 
     def next_alt_model(is_overload=False):
@@ -2245,11 +2309,55 @@ def run_turn(st, prompt, attachments=None, inspect_mode=False, inspect_root="", 
         think_text, clean_content = split_think(raw_content)
 
         combined_think = "\n".join(x for x in (reasoning, think_text) if x).strip()
-        if combined_think:
-            print_ai_thinking(combined_think)
-
         clean_content, had_fake_receipt = strip_fake_receipts(clean_content)
+
+        # Visible Thinking BEFORE every action (live flushed box!)
+        if combined_think:
+            print_ai_thinking(combined_think, step_label=step_lbl, tag="THINKING", show=st.show_thinking)
+        elif tool_calls and clean_content:
+            print_ai_thinking(clean_content, step_label=step_lbl, tag="THINKING", show=st.show_thinking)
+            clean_content = ""
+        elif tool_calls and st.show_thinking:
+            plan_bits = []
+            for _tc in tool_calls[:3]:
+                _fn = (_tc.get("function") or {}).get("name", "tool")
+                _raw_a = (_tc.get("function") or {}).get("arguments") or "{}"
+                try:
+                    _a = json.loads(_raw_a) if isinstance(_raw_a, str) else _raw_a
+                    _why = str((_a or {}).get("reason") or "").strip() if isinstance(_a, dict) else ""
+                except Exception:
+                    _why = ""
+                if _why:
+                    plan_bits.append(f"{_fn}: {_why}")
+                else:
+                    plan_bits.append(f"Run {_fn}")
+            if last_tool_note:
+                plan_bits.insert(0, f"After previous result ({last_tool_note})")
+            print_ai_thinking(" -> ".join(plan_bits), step_label=step_lbl, tag="PLAN", show=st.show_thinking)
+
         if not tool_calls:
+            # Verification Guard: refuse premature "done!" if any created/edited script still has syntax errors!
+            if pending_syntax_errors and syntax_retries < 2 and not st.no_exec:
+                syntax_retries += 1
+                err_lines = "\n".join(f"- {ep}: {emsg}" for ep, emsg in list(pending_syntax_errors.items())[:5])
+                print(red_bold(f"  [!] Verification Guard: syntax error still present — sending back to THINK & FIX ({syntax_retries}/2)..."), flush=True)
+                if syntax_retries == 2 and "lite" in st.model.lower():
+                    alt_strong = next_alt_model(is_overload=True)
+                    if alt_strong and "lite" not in alt_strong.lower():
+                        print(yellow(f"  [i] Upgrading '{st.model}' -> '{alt_strong}' to fix syntax cleanly."), flush=True)
+                        st.model = alt_strong
+                active_msgs.append({"role": "assistant", "content": clean_content or "(claimed done)"})
+                active_msgs.append({
+                    "role": "user",
+                    "content": (
+                        "VERIFICATION FAILED! You cannot finish yet because file(s) you created/edited have syntax errors:\n"
+                        f"{err_lines}\n"
+                        "Think in <think>...</think> about the exact cause, FIX the file with edit_file/write_file, "
+                        "and re-verify before replying done."
+                    ),
+                })
+                next_tool_choice = "required"
+                continue
             real_total = sum(real_exec_counts.values())
             should_enforce = (
                 real_total == 0
@@ -2272,8 +2380,8 @@ def run_turn(st, prompt, attachments=None, inspect_mode=False, inspect_root="", 
                     "role": "user",
                     "content": (
                         "CRITICAL ERROR: You made ZERO tool calls! Nothing was executed on the phone. "
-                        "Do NOT fabricate output, file sizes, or '[Actions this turn: ...]'. "
-                        "Invoke run_shell (or run_root if root is required) RIGHT NOW to actually execute the user's request."
+                        "Think first in <think>...</think>, do NOT fabricate output or '[Actions this turn: ...]', "
+                        "and invoke run_shell (or run_root if root is required) RIGHT NOW to actually execute the user's request."
                     ),
                 })
                 next_tool_choice = "required"
@@ -2399,7 +2507,14 @@ def run_turn(st, prompt, attachments=None, inspect_mode=False, inspect_root="", 
                     print(red(f"└─ exit {rc} ({ms}ms)"))
                     real_exec_counts["root"] += 1
                     executed_digest.append(f"ROOT `{cmd_str[:80]}` (rc={rc})")
-                    active_msgs.append({"role": "tool", "tool_call_id": tc_id, "content": f"EXIT_CODE={rc}\nOUTPUT:\n{out}"})
+                    last_tool_note = f"root exit={rc}"
+                    obs_note = "\nOBSERVE: Read EXIT_CODE and OUTPUT carefully in <think> before your next step."
+                    if rc != 0:
+                        print(yellow(f"  🔎 Observed: root command FAILED (exit={rc}) — analyzing before next step..."), flush=True)
+                        obs_note = f"\nOBSERVE: Command FAILED (exit={rc})! Think carefully in <think> about why before retrying or changing approach."
+                    else:
+                        print(dim(f"  🔎 Observed: exit 0 ({len(out)} chars output) — analyzing next step..."), flush=True)
+                    active_msgs.append({"role": "tool", "tool_call_id": tc_id, "content": f"EXIT_CODE={rc}\nOUTPUT:\n{out}{obs_note}"})
                 else:
                     if not st.auto_yes:
                         ans = prompt_interactive(green("│  Run command? [Y/n/q]: "))
@@ -2424,7 +2539,29 @@ def run_turn(st, prompt, attachments=None, inspect_mode=False, inspect_root="", 
                     print(green(f"└─ exit {rc} ({ms}ms)"))
                     real_exec_counts["shell"] += 1
                     executed_digest.append(f"SHELL `{cmd_str[:80]}` (rc={rc})")
-                    active_msgs.append({"role": "tool", "tool_call_id": tc_id, "content": f"EXIT_CODE={rc}\nOUTPUT:\n{out}"})
+                    last_tool_note = f"shell exit={rc}"
+                    auto_chk_notes = []
+                    for _tgt in _extract_redirect_targets(cmd_str, st.cwd):
+                        _ok_v, _err_v = _auto_verify_file(_tgt)
+                        if _ok_v:
+                            pending_syntax_errors.pop(_tgt, None)
+                            print(dim(f"  ✓ Syntax verified: {_tgt}"), flush=True)
+                            auto_chk_notes.append(f"AUTO_SYNTAX_CHECK=OK ({_tgt})")
+                        else:
+                            pending_syntax_errors[_tgt] = _err_v
+                            print(red_bold(f"  ✗ AUTO-VERIFY FAILED: {_err_v}"), flush=True)
+                            auto_chk_notes.append(f"AUTO_SYNTAX_CHECK=FAIL: {_err_v}")
+                    if rc != 0:
+                        print(yellow(f"  🔎 Observed: shell command FAILED (exit={rc}) — analyzing before next step..."), flush=True)
+                        obs_note = f"\nOBSERVE: Command FAILED (exit={rc})! Think carefully in <think> about the exact error before retrying or changing approach."
+                    else:
+                        print(dim(f"  🔎 Observed: exit 0 ({len(out)} chars output) — analyzing next step..."), flush=True)
+                        obs_note = "\nOBSERVE: Read EXIT_CODE and OUTPUT carefully in <think> before your next step."
+                    if auto_chk_notes:
+                        obs_note += "\n" + "\n".join(auto_chk_notes)
+                        if any("FAIL:" in x for x in auto_chk_notes):
+                            obs_note += "\nFIX REQUIRED: Do NOT report success — fix the syntax error above and re-verify!"
+                    active_msgs.append({"role": "tool", "tool_call_id": tc_id, "content": f"EXIT_CODE={rc}\nOUTPUT:\n{out}{obs_note}"})
 
             elif fn_name == "read_file":
                 target = str(args.get("path") or "")
@@ -2514,6 +2651,19 @@ def run_turn(st, prompt, attachments=None, inspect_mode=False, inspect_root="", 
                     print((green("└─ ✓ ") + dim(meta)) if ok else (red("└─ ✗ ") + red(res)))
                     real_exec_counts["file"] += 1
                     executed_digest.append(f"WRITE `{target}`")
+                    abs_t = resolve_path(st.cwd, target)
+                    if ok:
+                        _ok_v, _err_v = _auto_verify_file(abs_t)
+                        if _ok_v:
+                            pending_syntax_errors.pop(abs_t, None)
+                            if os.path.splitext(abs_t)[1].lower() in AUTO_VERIFY_EXTS:
+                                print(dim(f"  ✓ Syntax verified: {abs_t}"), flush=True)
+                                res += "\nAUTO_SYNTAX_CHECK=OK"
+                        else:
+                            pending_syntax_errors[abs_t] = _err_v
+                            print(red_bold(f"  ✗ AUTO-VERIFY FAILED: {_err_v}"), flush=True)
+                            res += f"\nAUTO_SYNTAX_CHECK=FAIL: {_err_v}\nFIX REQUIRED: Fix this syntax error in <think> before claiming done!"
+                    last_tool_note = f"write {target} ({'ok' if ok else 'err'})"
                     active_msgs.append({"role": "tool", "tool_call_id": tc_id, "content": res})
                 else:
                     ok, res, diff_info = tool_edit_file(st.cwd, args, st.tmp_dir, st.session)
@@ -2524,6 +2674,19 @@ def run_turn(st, prompt, attachments=None, inspect_mode=False, inspect_root="", 
                         print(red(f"└─ ✗ {res}"))
                     real_exec_counts["file"] += 1
                     executed_digest.append(f"EDIT `{target}`")
+                    abs_t = resolve_path(st.cwd, target)
+                    if ok:
+                        _ok_v, _err_v = _auto_verify_file(abs_t)
+                        if _ok_v:
+                            pending_syntax_errors.pop(abs_t, None)
+                            if os.path.splitext(abs_t)[1].lower() in AUTO_VERIFY_EXTS:
+                                print(dim(f"  ✓ Syntax verified: {abs_t}"), flush=True)
+                                res += "\nAUTO_SYNTAX_CHECK=OK"
+                        else:
+                            pending_syntax_errors[abs_t] = _err_v
+                            print(red_bold(f"  ✗ AUTO-VERIFY FAILED: {_err_v}"), flush=True)
+                            res += f"\nAUTO_SYNTAX_CHECK=FAIL: {_err_v}\nFIX REQUIRED: Fix this syntax error in <think> before claiming done!"
+                    last_tool_note = f"edit {target} ({'ok' if ok else 'err'})"
                     active_msgs.append({"role": "tool", "tool_call_id": tc_id, "content": res})
 
         if aborted:
@@ -2565,7 +2728,7 @@ def run_repl(st, initial_attachments=None):
     queued_attachments = list(initial_attachments or [])
     if queued_attachments:
         print(cyan(f"  📎 Queued for next message: ") + white(", ".join(queued_attachments)))
-    print(dim("  Interactive OpenCode REPL ready. Commands: /help /status /inspect /attach /detach /model /provider /undo /cd /clear /exit"))
+    print(dim("  Interactive OpenCode REPL ready. Commands: /help /status /inspect /reports /think /attach /detach /model /provider /undo /cd /clear /exit"))
     while True:
         try:
             line = prompt_interactive(cyan(f"\n[{st.session}] ") + white_bold("❯ "))
@@ -2584,6 +2747,8 @@ def run_repl(st, initial_attachments=None):
             print(white("  /help                Show slash commands"))
             print(white("  /status              Show provider, model, cwd, memory & tokens"))
             print(white("  /inspect [dir] [msg] Run tree + safe read + bug/leak audit (-i) with optional focus"))
+            print(white("  /reports             List saved -i inspection reports"))
+            print(white("  /think [on|off]      Toggle live Thinking -> Act -> Observe boxes"))
             print(white("  /attach <file>       Attach file to next message (repeatable)"))
             print(white("  /detach              Clear queued attachments"))
             print(white("  /model <id>          Switch active model mid-session"))
@@ -2592,6 +2757,28 @@ def run_repl(st, initial_attachments=None):
             print(white("  /cd <dir>            Change working directory"))
             print(white("  /clear               Reset /tmp memory for this session"))
             print(white("  /exit                Exit REPL"))
+            continue
+        if text == "/reports":
+            r_files = sorted(
+                [os.path.join(st.tmp_dir, fn) for fn in os.listdir(st.tmp_dir) if fn.startswith("tbrowser_inspect_") and fn.endswith(".md")],
+                key=lambda p: os.path.getmtime(p),
+                reverse=True,
+            )[:10] if os.path.isdir(st.tmp_dir) else []
+            if not r_files:
+                print(dim("  (no inspection reports yet — run /inspect)"))
+            else:
+                for rf in r_files:
+                    print(white(f"  • {os.path.basename(rf)} ({os.path.getsize(rf)} bytes) -> {rf}"))
+            continue
+        if text == "/think" or text.startswith("/think "):
+            arg_t = text[6:].strip().lower()
+            if arg_t in ("on", "1", "true", "yes"):
+                st.show_thinking = True
+            elif arg_t in ("off", "0", "false", "no"):
+                st.show_thinking = False
+            else:
+                st.show_thinking = not st.show_thinking
+            print(green(f"  ✓ Live thinking display -> {'ON' if st.show_thinking else 'OFF'}"))
             continue
         if text == "/inspect" or text.startswith("/inspect "):
             insp_raw = text[8:].strip()
@@ -2668,7 +2855,7 @@ def main():
     repl_mode = force_repl or (not prompt and not attachments and not st.inspect_mode)
     uid = os.geteuid() if hasattr(os, "geteuid") else -1
 
-    print_header(st.provider, st.model, st.cwd, uid, st.session, st.hist_path, st.auto_yes, st.auto_root, st.no_exec, bool(st.alt_api_key), repl_mode, inspect_mode=st.inspect_mode)
+    print_header(st.provider, st.model, st.cwd, uid, st.session, st.hist_path, st.auto_yes, st.auto_root, st.no_exec, bool(st.alt_api_key), repl_mode, inspect_mode=st.inspect_mode, show_thinking=st.show_thinking)
 
     if repl_mode:
         if not prompt and not attachments and not sys.stdin.isatty():

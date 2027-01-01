@@ -1439,4 +1439,323 @@ sys.exit(p.returncode or 0)
             dir.deleteRecursively()
         }
     }
+
+    @Test
+    fun visibleThinkingLoopAndAutoSyntaxVerificationGuard_catchesBrokenHeredocAndReThinks() {
+        val dir = Files.createTempDirectory("tb_think_verify_").toFile()
+        val workspace = File(dir, "ws").apply { mkdirs() }
+        val tmpDir = File(dir, "tmp").apply { mkdirs() }
+        val targetScript = File(workspace, "screencast.sh")
+
+        fun jEsc(s: String): String =
+            "\"" + s.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n") + "\""
+
+        val brokenCmd = "cat << 'EOF' > screencast.sh\n" +
+            "#!/usr/bin/env bash\n" +
+            "case \"1\" in\n" +
+            "  1) echo rec ;;\n" +
+            "es:EOF\n" +
+            "echo done\n"
+        val fixedContent = "#!/usr/bin/env bash\n" +
+            "case \"1\" in\n" +
+            "  1) echo rec ;;\n" +
+            "esac\n"
+
+        val seenBodies = CopyOnWriteArrayList<String>()
+        val reqCount = AtomicInteger(0)
+
+        val llmServer = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        val llmPort = llmServer.address.port
+        llmServer.createContext("/v1beta/openai/chat/completions") { ex ->
+            val body = ex.requestBody.bufferedReader(StandardCharsets.UTF_8).readText()
+            seenBodies.add(body)
+            val n = reqCount.incrementAndGet()
+            val respJson = when (n) {
+                1 -> {
+                    val args = "{\"command\":${jEsc("echo ffmpeg adb")},\"reason\":${jEsc("Check available tools first")}}"
+                    val content = "<think>Goal: implement real screencast. First checking which tools exist.</think>"
+                    """{"choices":[{"message":{"role":"assistant","content":${jEsc(content)},"tool_calls":[{"id":"t1","type":"function","function":{"name":"run_shell","arguments":${jEsc(args)}}}]}}]}"""
+                }
+                2 -> {
+                    // No <think> tag -> exercises PLAN fallback; writes broken heredoc (exact es:EOF bug from user log!)
+                    val args = "{\"command\":${jEsc(brokenCmd)},\"reason\":${jEsc("Create screencast utility script")}}"
+                    """{"choices":[{"message":{"role":"assistant","content":null,"tool_calls":[{"id":"t2","type":"function","function":{"name":"run_shell","arguments":${jEsc(args)}}}]}}]}"""
+                }
+                3 -> {
+                    // Tries to prematurely declare victory despite bash -n failure!
+                    """{"choices":[{"message":{"role":"assistant","content":"Screencast successfully implemented!"}}]}"""
+                }
+                4 -> {
+                    // After Verification Guard blocks premature finish, thinks & fixes screencast.sh
+                    val args = "{\"path\":${jEsc("screencast.sh")},\"content\":${jEsc(fixedContent)}}"
+                    val content = "<think>Observed bash syntax error (es:EOF). Fixing case closing esac now.</think>"
+                    """{"choices":[{"message":{"role":"assistant","content":${jEsc(content)},"tool_calls":[{"id":"t4","type":"function","function":{"name":"write_file","arguments":${jEsc(args)}}}]}}]}"""
+                }
+                else -> {
+                    """{"choices":[{"message":{"role":"assistant","content":"Screencast script fixed and verified with bash -n."}}]}"""
+                }
+            }
+            val bytes = respJson.toByteArray(StandardCharsets.UTF_8)
+            ex.responseHeaders.add("Content-Type", "application/json")
+            ex.sendResponseHeaders(200, bytes.size.toLong())
+            ex.responseBody.use { it.write(bytes) }
+        }
+        llmServer.start()
+
+        try {
+            val scriptFile = writeScript(dir)
+            val envMap = mapOf(
+                "GEMINI_API_KEY" to "AQ_test_think_123456",
+                "GEMINI_API_BASE" to "http://127.0.0.1:$llmPort/v1beta/openai",
+                "GEMINI_MODEL" to "gemini-3.5-flash-lite",
+                "TBROWSER_AGENT_TMP" to tmpDir.absolutePath,
+                "TBROWSER_AGENT_CONF" to File(dir, "missing.env").absolutePath,
+            )
+
+            val p = ProcessBuilder(
+                "bash", scriptFile.absolutePath,
+                "-r", "-a", "bhai screencast implement kar de", "--yes-all",
+                "--cwd", workspace.absolutePath,
+                "--session", "think_verify_s",
+                "--gemini",
+            ).redirectErrorStream(true).apply { environment().putAll(envMap) }.start()
+            val out = p.inputStream.bufferedReader(StandardCharsets.UTF_8).readText()
+            assertEquals("Thinking/Verify run failed:\n$out", 0, p.waitFor())
+
+            assertTrue("Expected lite model tip in header:\n$out", out.contains("lite model active"))
+            assertTrue("Expected visible THINKING box for Step 1:\n$out", out.contains("THINKING [Step 1]"))
+            assertTrue("Expected thinking text printed:\n$out", out.contains("First checking which tools exist"))
+            assertTrue("Expected PLAN fallback box for Step 2:\n$out", out.contains("PLAN [Step 2]"))
+            assertTrue("Expected post-command Observed line:\n$out", out.contains("Observed: exit 0"))
+            assertTrue("Expected AUTO-VERIFY FAILED on broken es:EOF:\n$out", out.contains("AUTO-VERIFY FAILED"))
+            assertTrue("Expected Verification Guard interception:\n$out", out.contains("Verification Guard: syntax error still present"))
+            assertTrue("Expected post-guard THINKING box for Step 4:\n$out", out.contains("THINKING [Step 4]"))
+            assertTrue("Expected Syntax verified after fix:\n$out", out.contains("Syntax verified:"))
+            assertEquals("Expected 5 LLM turns (check -> broken heredoc -> blocked premature done -> fix -> final)", 5, reqCount.get())
+
+            // Confirm OBSERVE and AUTO_SYNTAX_CHECK=FAIL were actually fed to the LLM
+            assertTrue("LLM turn 2 missing OBSERVE note", seenBodies[1].contains("OBSERVE:"))
+            assertTrue("LLM turn 3 missing AUTO_SYNTAX_CHECK=FAIL", seenBodies[2].contains("AUTO_SYNTAX_CHECK=FAIL"))
+            assertTrue("LLM turn 4 missing VERIFICATION FAILED guard prompt", seenBodies[3].contains("VERIFICATION FAILED!"))
+            assertTrue("LLM turn 5 missing AUTO_SYNTAX_CHECK=OK", seenBodies[4].contains("AUTO_SYNTAX_CHECK=OK"))
+
+            // Confirm final script on disk passes real bash -n
+            val chk = ProcessBuilder("bash", "-n", targetScript.absolutePath).redirectErrorStream(true).start()
+            val chkOut = chk.inputStream.bufferedReader(StandardCharsets.UTF_8).readText()
+            assertEquals("Fixed screencast.sh failed bash -n:\n$chkOut", 0, chk.waitFor())
+
+            // Confirm --no-think suppresses thinking boxes cleanly
+            reqCount.set(0)
+            val pQuiet = ProcessBuilder(
+                "bash", scriptFile.absolutePath,
+                "-r", "-a", "check tools", "--no-think", "--yes-all",
+                "--cwd", workspace.absolutePath,
+                "--session", "think_quiet_s",
+                "--gemini",
+            ).redirectErrorStream(true).apply { environment().putAll(envMap) }.start()
+            val outQuiet = pQuiet.inputStream.bufferedReader(StandardCharsets.UTF_8).readText()
+            // Wait: in quiet mode turn 2 breaks early? Turn 2 writes broken heredoc, turn 3 blocked, turn 4 fixes, turn 5 finishes
+            assertEquals("Quiet --no-think run failed:\n$outQuiet", 0, pQuiet.waitFor())
+            assertFalse("--no-think must suppress THINKING box:\n$outQuiet", outQuiet.contains("THINKING [Step"))
+            assertFalse("--no-think must suppress PLAN box:\n$outQuiet", outQuiet.contains("PLAN [Step"))
+        } finally {
+            llmServer.stop(0)
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun agentFeaturesUpgrade_thinkingObserveReportsDoctorAndEditHintWork() {
+        val dir = Files.createTempDirectory("tb_agent_upg_").toFile()
+        val workspace = File(dir, "ws").apply { mkdirs() }
+        val tmpDir = File(dir, "tmp").apply { mkdirs() }
+        val demoFile = File(workspace, "demo.txt").apply {
+            writeText("alpha_value = 100\nbeta_value = 200\n", StandardCharsets.UTF_8)
+        }
+        val fakeReport = File(tmpDir, "tbrowser_inspect_demo_20270101_000000.md").apply {
+            writeText("# Report\n- ok\n", StandardCharsets.UTF_8)
+        }
+
+        val bridgeServer = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        val bridgePort = bridgeServer.address.port
+        bridgeServer.createContext("/status") { ex ->
+            val ok = """{"status":"ok","mode":"ui","url":"https://example.com"}""".toByteArray(StandardCharsets.UTF_8)
+            ex.responseHeaders.add("Content-Type", "application/json")
+            ex.sendResponseHeaders(200, ok.size.toLong())
+            ex.responseBody.use { it.write(ok) }
+        }
+        bridgeServer.createContext("/title") { ex ->
+            val ok = """{"title":"Example"}""".toByteArray(StandardCharsets.UTF_8)
+            ex.responseHeaders.add("Content-Type", "application/json")
+            ex.sendResponseHeaders(200, ok.size.toLong())
+            ex.responseBody.use { it.write(ok) }
+        }
+        bridgeServer.start()
+
+        val reqCount = AtomicInteger(0)
+        val seenBodies = CopyOnWriteArrayList<String>()
+        fun jEsc(s: String): String =
+            "\"" + s.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n") + "\""
+
+        val llmServer = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        val llmPort = llmServer.address.port
+        llmServer.createContext("/v1beta/openai/chat/completions") { ex ->
+            val body = ex.requestBody.bufferedReader(StandardCharsets.UTF_8).readText()
+            seenBodies.add(body)
+            val n = reqCount.incrementAndGet()
+            val respJson = if (body.contains("run_tbrowser")) {
+                when (n) {
+                    1 -> {
+                        val args = "{\"command\":\"title\",\"reason\":\"Read current page title\"}"
+                        """{"choices":[{"message":{"role":"assistant","content":${jEsc("<think>Checking browser page title first.</think>")},"tool_calls":[{"id":"b1","type":"function","function":{"name":"run_tbrowser","arguments":${jEsc(args)}}}]}}]}"""
+                    }
+                    else -> """{"choices":[{"message":{"role":"assistant","content":"Page title checked successfully."}}]}"""
+                }
+            } else {
+                when (n) {
+                    1 -> {
+                        val args = "{\"path\":${jEsc(demoFile.absolutePath)},\"old_text\":${jEsc("alpha_valeu = 100")},\"new_text\":${jEsc("alpha_value = 999")}}"
+                        """{"choices":[{"message":{"role":"assistant","content":${jEsc("<think>Testing edit mismatch hint.</think>")},"tool_calls":[{"id":"e1","type":"function","function":{"name":"edit_file","arguments":${jEsc(args)}}}]}}]}"""
+                    }
+                    else -> """{"choices":[{"message":{"role":"assistant","content":"Done checking."}}]}"""
+                }
+            }
+            val bytes = respJson.toByteArray(StandardCharsets.UTF_8)
+            ex.responseHeaders.add("Content-Type", "application/json")
+            ex.sendResponseHeaders(200, bytes.size.toLong())
+            ex.responseBody.use { it.write(bytes) }
+        }
+        llmServer.start()
+
+        try {
+            val scriptFile = writeScript(dir)
+            val envMap = mapOf(
+                "GEMINI_API_KEY" to "AQ_test_upg_123456",
+                "GEMINI_API_BASE" to "http://127.0.0.1:$llmPort/v1beta/openai",
+                "GEMINI_MODEL" to "gemini-3.5-flash-lite",
+                "TBROWSER_PORT" to bridgePort.toString(),
+                "TBROWSER_AGENT_TMP" to tmpDir.absolutePath,
+                "TBROWSER_AGENT_CONF" to File(dir, "missing.env").absolutePath,
+            )
+
+            // 1. Normal browser agent: visible THINKING + Observed + lite tip + --no-think
+            val pNorm = ProcessBuilder(
+                "bash", scriptFile.absolutePath,
+                "-a", "check title", "--gemini", "--yes", "--session", "norm_think",
+            ).redirectErrorStream(true).apply { environment().putAll(envMap) }.start()
+            val outNorm = pNorm.inputStream.bufferedReader(StandardCharsets.UTF_8).readText()
+            assertEquals("Normal agent think failed:\n$outNorm", 0, pNorm.waitFor())
+            assertTrue("Expected think=ON header:\n$outNorm", outNorm.contains("think=ON"))
+            assertTrue("Expected lite tip:\n$outNorm", outNorm.contains("lite model active"))
+            assertTrue("Expected THINKING box:\n$outNorm", outNorm.contains("THINKING [Step 1]"))
+            assertTrue("Expected Observed line:\n$outNorm", outNorm.contains("Observed: exit 0"))
+            assertTrue("Expected OBSERVE injected into LLM turn 2", seenBodies[1].contains("OBSERVE:"))
+
+            // 2. Normal agent --no-think suppresses thinking box
+            reqCount.set(0)
+            val pNormQuiet = ProcessBuilder(
+                "bash", scriptFile.absolutePath,
+                "-a", "check title", "--no-think", "--gemini", "--yes", "--session", "norm_quiet",
+            ).redirectErrorStream(true).apply { environment().putAll(envMap) }.start()
+            val outNormQuiet = pNormQuiet.inputStream.bufferedReader(StandardCharsets.UTF_8).readText()
+            assertEquals("Normal agent --no-think failed:\n$outNormQuiet", 0, pNormQuiet.waitFor())
+            assertTrue("Expected think=OFF header:\n$outNormQuiet", outNormQuiet.contains("think=OFF"))
+            assertFalse("--no-think must hide THINKING box:\n$outNormQuiet", outNormQuiet.contains("THINKING [Step"))
+
+            // 3. Routing fix: -a "focus" -ri routes to Root Agent Inspection Mode!
+            reqCount.set(0)
+            val pRoute = ProcessBuilder(
+                "bash", scriptFile.absolutePath,
+                "-a", "check demo file", "-ri", "--yes-all",
+                "--cwd", workspace.absolutePath, "--session", "route_ri", "--gemini",
+            ).redirectErrorStream(true).apply { environment().putAll(envMap) }.start()
+            val outRoute = pRoute.inputStream.bufferedReader(StandardCharsets.UTF_8).readText()
+            assertEquals("Routing -a ... -ri failed:\n$outRoute", 0, pRoute.waitFor())
+            assertTrue("Expected Root Agent INSPECT (-i):\n$outRoute", outRoute.contains("INSPECT (-i)"))
+            assertTrue("Expected Focus banner:\n$outRoute", outRoute.contains("Focus:") && outRoute.contains("check demo file"))
+            assertTrue("Expected think: ON in root header:\n$outRoute", outRoute.contains("think: ON"))
+
+            // 4. Root agent edit_file mismatch returns closest-line hint
+            reqCount.set(0)
+            seenBodies.clear()
+            val pEdit = ProcessBuilder(
+                "bash", scriptFile.absolutePath,
+                "-r", "-a", "update alpha", "--yes-all",
+                "--cwd", workspace.absolutePath, "--session", "edit_hint", "--gemini",
+            ).redirectErrorStream(true).apply { environment().putAll(envMap) }.start()
+            val outEdit = pEdit.inputStream.bufferedReader(StandardCharsets.UTF_8).readText()
+            assertEquals("Root edit_file hint run failed:\n$outEdit", 0, pEdit.waitFor())
+            assertTrue("Expected Closest line hint in terminal & LLM feedback:\n$outEdit", outEdit.contains("Closest line:") && seenBodies[1].contains("alpha_value = 100"))
+
+            // 5. agent doctor & agent reports & agent clear reports
+            val pDoc = ProcessBuilder("bash", scriptFile.absolutePath, "agent", "doctor")
+                .redirectErrorStream(true).apply { environment().putAll(envMap) }.start()
+            val outDoc = pDoc.inputStream.bufferedReader(StandardCharsets.UTF_8).readText()
+            assertEquals("agent doctor failed:\n$outDoc", 0, pDoc.waitFor())
+            assertTrue("Doctor missing v8.5.0:\n$outDoc", outDoc.contains("v8.5.0"))
+            assertTrue("Doctor missing Think Loop:\n$outDoc", outDoc.contains("Think Loop"))
+            assertTrue("Doctor missing Model Tip for lite:\n$outDoc", outDoc.contains("Model Tip"))
+
+            val pRep = ProcessBuilder("bash", scriptFile.absolutePath, "agent", "reports")
+                .redirectErrorStream(true).apply { environment().putAll(envMap) }.start()
+            val outRep = pRep.inputStream.bufferedReader(StandardCharsets.UTF_8).readText()
+            assertEquals("agent reports failed:\n$outRep", 0, pRep.waitFor())
+            assertTrue("Expected fake report listed:\n$outRep", outRep.contains(fakeReport.name))
+
+            // 6. REPL /reports and /think off / /think on
+            val pRepl = """
+import fcntl, os, pty, select, subprocess, sys, termios, time
+master, slave = pty.openpty()
+def _setup():
+    os.setsid()
+    fcntl.ioctl(slave, termios.TIOCSCTTY, 0)
+p = subprocess.Popen(
+    ["bash", sys.argv[1], "-r", "--repl", "--cwd", sys.argv[2], "--session", "upg_repl", "--gemini"],
+    stdin=slave, stdout=slave, stderr=slave, env=os.environ.copy(), close_fds=True, preexec_fn=_setup
+)
+os.close(slave)
+buf = b""
+cmds = [b"/reports\n", b"/think off\n", b"/think on\n", b"/exit\n"]
+idx = 0
+deadline = time.time() + 20
+while time.time() < deadline:
+    r, _, _ = select.select([master], [], [], 0.2)
+    if r:
+        try:
+            chunk = os.read(master, 4096)
+        except OSError:
+            break
+        if not chunk:
+            break
+        buf += chunk
+        if idx < len(cmds) and buf.count(b"[upg_repl]") > idx:
+            os.write(master, cmds[idx])
+            idx += 1
+    elif p.poll() is not None:
+        break
+p.wait(timeout=5)
+os.close(master)
+sys.stdout.buffer.write(buf)
+sys.exit(p.returncode or 0)
+""".trimIndent()
+            val rp = ProcessBuilder("python3", "-c", pRepl, scriptFile.absolutePath, workspace.absolutePath)
+                .redirectErrorStream(true).apply { environment().putAll(envMap) }.start()
+            val rpOut = rp.inputStream.bufferedReader(StandardCharsets.UTF_8).readText()
+            assertEquals("REPL /reports /think failed:\n$rpOut", 0, rp.waitFor())
+            assertTrue("REPL /reports missing report:\n$rpOut", rpOut.contains(fakeReport.name))
+            assertTrue("REPL /think off missing confirmation:\n$rpOut", rpOut.contains("Live thinking display -> OFF"))
+            assertTrue("REPL /think on missing confirmation:\n$rpOut", rpOut.contains("Live thinking display -> ON"))
+
+            // 7. agent clear reports removes inspection report files
+            val pClr = ProcessBuilder("bash", scriptFile.absolutePath, "agent", "clear", "reports")
+                .redirectErrorStream(true).apply { environment().putAll(envMap) }.start()
+            val outClr = pClr.inputStream.bufferedReader(StandardCharsets.UTF_8).readText()
+            assertEquals("agent clear reports failed:\n$outClr", 0, pClr.waitFor())
+            assertFalse("Report should be deleted after clear reports", fakeReport.exists())
+        } finally {
+            llmServer.stop(0)
+            bridgeServer.stop(0)
+            dir.deleteRecursively()
+        }
+    }
 }
