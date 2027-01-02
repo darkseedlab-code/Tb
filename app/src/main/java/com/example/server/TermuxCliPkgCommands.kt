@@ -210,10 +210,12 @@ _tb_pkg_fetch_index() {
 }
 
 _tb_pkg_run_summary() {
-    python3 - "${d}TB_PKG_INDEX" "${d}TB_PKG_INSTALLED" "${d}CLI_VERSION" "${d}{1:-summary}" <<'PYEOF'
-import json, sys, os
+    local target_bin
+    target_bin=${d}(_tb_pkg_target_bin)
+    python3 - "${d}TB_PKG_INDEX" "${d}TB_PKG_INSTALLED" "${d}CLI_VERSION" "${d}{1:-summary}" "${d}target_bin" "${d}TB_PKG_DIR" <<'PYEOF'
+import hashlib, json, sys, os
 
-idx_path, inst_path, cli_ver, mode = sys.argv[1:5]
+idx_path, inst_path, cli_ver, mode, target_bin, pkg_dir = sys.argv[1:7]
 idx = json.load(open(idx_path))
 try:
     inst = json.load(open(inst_path))
@@ -228,6 +230,39 @@ def fmt_b(n):
         return f"{n/1024:.1f} KB"
     return f"{n} B"
 
+def file_sha256(path):
+    try:
+        if path and os.path.isfile(path):
+            h = hashlib.sha256()
+            with open(path, "rb") as f:
+                for chunk in iter(lambda: f.read(65536), b""):
+                    h.update(chunk)
+            return h.hexdigest()
+    except Exception:
+        pass
+    return ""
+
+def local_pkg_path(name):
+    if name == "tbrowser-cli":
+        return target_bin
+    if name == "tbrowser-docs":
+        return os.path.join(pkg_dir, "docs.json")
+    return os.path.join(pkg_dir, "packages", name)
+
+def pkg_needs_upgrade(p, cur):
+    name = p.get("name", "")
+    ver = p.get("version", "")
+    sha = p.get("sha256", "")
+    rsha = p.get("rawSha256", "")
+    cur_ver = cur.get("version", cli_ver if name == "tbrowser-cli" else "")
+    cur_sha = cur.get("sha256", "")
+    disk_rsha = file_sha256(local_pkg_path(name))
+    if rsha and disk_rsha:
+        return disk_rsha != rsha
+    if cur_sha and sha:
+        return cur_sha != sha
+    return (ver != cur_ver) or (name == "tbrowser-docs" and not cur)
+
 pkgs = idx.get("packages", [])
 upgradable = []
 opt_apk = None
@@ -235,21 +270,15 @@ opt_apk = None
 for p in pkgs:
     name = p.get("name", "")
     ver = p.get("version", "")
-    sha = p.get("sha256", "")
     sz = int(p.get("compressedBytes", p.get("sizeBytes", 0)) or 0)
     cur = inst.get(name, {})
     cur_ver = cur.get("version", cli_ver if name == "tbrowser-cli" else "")
-    cur_sha = cur.get("sha256", "")
     is_opt = bool(p.get("optional", False))
     if is_opt:
         if ver and ver != cli_ver:
             opt_apk = (name, ver, sz)
         continue
-    if cur_sha and sha:
-        needs = (cur_sha != sha)
-    else:
-        needs = (ver != cur_ver) or (name == "tbrowser-docs" and not cur)
-    if needs:
+    if pkg_needs_upgrade(p, cur):
         upgradable.append((name, cur_ver or "(none)", ver, sz))
 
 if mode == "summary":
@@ -271,18 +300,16 @@ elif mode in ("list", "upgradable"):
     for p in pkgs:
         name = p.get("name", "")
         ver = p.get("version", "")
-        sha = p.get("sha256", "")
         sz = int(p.get("compressedBytes", p.get("sizeBytes", 0)) or 0)
         cur = inst.get(name, {})
         cur_ver = cur.get("version", cli_ver if name == "tbrowser-cli" else "(app)")
-        cur_sha = cur.get("sha256", "")
         is_opt = bool(p.get("optional", False))
         if is_opt:
             st = "optional-apk" if (ver and ver != cli_ver) else "up-to-date"
             if only_up and st == "up-to-date":
                 continue
         else:
-            needs = (cur_sha != sha) if (cur_sha and sha) else ((ver != cur_ver) or (name == "tbrowser-docs" and not cur))
+            needs = pkg_needs_upgrade(p, cur)
             st = "upgradable" if needs else "up-to-date"
             if only_up and not needs:
                 continue
@@ -353,15 +380,37 @@ _tb_pkg_upgrade() {
     local filter_csv
     filter_csv=${d}(IFS=,; echo "${d}{req_pkgs[*]}")
 
+    local target_bin
+    target_bin=${d}(_tb_pkg_target_bin)
     local plan
-    plan=${d}(python3 - "${d}TB_PKG_INDEX" "${d}TB_PKG_INSTALLED" "${d}CLI_VERSION" "${d}force" "${d}filter_csv" <<'PYEOF'
-import json, sys
-idx_path, inst_path, cli_ver, force, filter_csv = sys.argv[1:6]
+    plan=${d}(python3 - "${d}TB_PKG_INDEX" "${d}TB_PKG_INSTALLED" "${d}CLI_VERSION" "${d}force" "${d}filter_csv" "${d}target_bin" "${d}TB_PKG_DIR" <<'PYEOF'
+import hashlib, json, os, sys
+idx_path, inst_path, cli_ver, force, filter_csv, target_bin, pkg_dir = sys.argv[1:8]
 idx = json.load(open(idx_path))
 try:
     inst = json.load(open(inst_path))
 except Exception:
     inst = {}
+
+def file_sha256(path):
+    try:
+        if path and os.path.isfile(path):
+            h = hashlib.sha256()
+            with open(path, "rb") as f:
+                for chunk in iter(lambda: f.read(65536), b""):
+                    h.update(chunk)
+            return h.hexdigest()
+    except Exception:
+        pass
+    return ""
+
+def local_pkg_path(name):
+    if name == "tbrowser-cli":
+        return target_bin
+    if name == "tbrowser-docs":
+        return os.path.join(pkg_dir, "docs.json")
+    return os.path.join(pkg_dir, "packages", name)
+
 wanted = set(x.strip() for x in filter_csv.split(",") if x.strip())
 for p in idx.get("packages", []):
     name = p.get("name", "")
@@ -378,7 +427,15 @@ for p in idx.get("packages", []):
     cur = inst.get(name, {})
     cur_ver = cur.get("version", cli_ver if name == "tbrowser-cli" else "")
     cur_sha = cur.get("sha256", "")
-    needs = (force == "true") or ((cur_sha != sha) if (cur_sha and sha) else ((ver != cur_ver) or (name == "tbrowser-docs" and not cur)))
+    disk_rsha = file_sha256(local_pkg_path(name))
+    if force == "true":
+        needs = True
+    elif rsha and disk_rsha:
+        needs = (disk_rsha != rsha)
+    elif cur_sha and sha:
+        needs = (cur_sha != sha)
+    else:
+        needs = (ver != cur_ver) or (name == "tbrowser-docs" and not cur)
     if needs:
         print(f"{name}\t{ver}\t{fname}\t{sha}\t{rsha}\t{sz}\t{url}")
 PYEOF
@@ -394,8 +451,6 @@ PYEOF
         return 0
     fi
 
-    local target_bin
-    target_bin=${d}(_tb_pkg_target_bin)
     local total_dl=0
     local upgraded_cnt=0
     local apk_note="false"

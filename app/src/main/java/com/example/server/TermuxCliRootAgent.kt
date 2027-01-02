@@ -327,7 +327,7 @@ SYSTEM_PROMPT = (
     "- fetch_url: Lightweight HTTP GET/HEAD reader for docs/APIs (port 8765 blocked).\n"
     "- undo_last_edit: Restore the most recent file write/edit/multi_edit checkpoint.\n"
     "- todo_plan: Manage a persistent multi-step task checklist (set/update/show/clear) shown to user.\n"
-    "- git_ops: Safe git inspection & non-destructive checkpoint (status/diff/log/branch/checkpoint/restore_file).\n"
+    "- git_ops: Safe git inspection & non-destructive checkpoint (status/diff/log/branch/checkpoint/restore_file; optional repo_path).\n"
     "- verify_project: Fast project syntax/health verifier (.py/.sh/.json/.xml + optional safe test check).\n"
     "CRITICAL ENGINEERING & THINKING PROTOCOL (MANDATORY ON EVERY STEP):\n"
     "1. THINK BEFORE EVERY ACTION: Always begin EVERY step with a short <think>...</think> block (2-5 concise lines) covering:\n"
@@ -555,6 +555,7 @@ TOOLS = [
                 "type": "object",
                 "properties": {
                     "action": {"type": "string", "description": "One of: status, diff, log, branch, checkpoint, restore_file."},
+                    "repo_path": {"type": "string", "description": "Optional git repository directory (supports '~' and relative paths; defaults to current cwd)."},
                     "path": {"type": "string", "description": "Optional file path for diff or required file path for restore_file."},
                     "limit": {"type": "integer", "description": "Optional commit count for log (default 10, max 30)."},
                 },
@@ -1309,8 +1310,27 @@ def clean_shell_output(raw, limit=MAX_TOOL_OUT_CHARS):
     omitted = len(raw) - limit
     return f"{raw[:head_n]}\n... [omitted {omitted} chars in middle] ...\n{raw[-tail_n:]}"
 
+def _fallback_cwd(cwd):
+    if cwd and os.path.isdir(cwd):
+        return cwd, False
+    fb = os.path.expanduser("~")
+    if not fb or not os.path.isdir(fb):
+        fb = "/tmp" if os.path.isdir("/tmp") else "/"
+    return fb, True
+
+def ensure_valid_cwd(st):
+    fb, changed = _fallback_cwd(st.cwd)
+    if changed:
+        old = st.cwd
+        st.cwd = fb
+        print(yellow(f"  [i] Previous cwd '{old}' no longer exists; fell back to ~ ({fb})"), flush=True)
+    return st.cwd
+
 def exec_shell_cmd(command, cwd, as_root=False, stream=False):
     t0 = time.time()
+    cwd, cwd_fell_back = _fallback_cwd(cwd)
+    if cwd_fell_back:
+        print(yellow(f"  [i] Previous cwd no longer exists; fell back to ~ ({cwd})"), flush=True)
     shell_bin = shutil.which("bash") or "/bin/sh"
     if as_root:
         if os.geteuid() == 0:
@@ -1636,25 +1656,31 @@ def tool_git_ops(st, cwd, args, tmp_dir, session):
     allowed = {"status", "diff", "log", "branch", "checkpoint", "restore_file"}
     if action not in allowed:
         return False, f"Blocked/unsupported git_ops action '{action}'. Allowed: status, diff, log, branch, checkpoint, restore_file.", "blocked"
-    rc_top, top_out, _ = _git_run(cwd, ["rev-parse", "--show-toplevel"])
+    repo_raw = str(args.get("repo_path") or "").strip()
+    if repo_raw.startswith("-"):
+        return False, "Invalid repo_path starting with '-' (flag injection blocked).", "blocked"
+    target_cwd = resolve_path(cwd, repo_raw) if repo_raw else cwd
+    if not target_cwd or not os.path.isdir(target_cwd):
+        return False, f"repo_path is not an existing directory: {target_cwd}", "no dir"
+    rc_top, top_out, _ = _git_run(target_cwd, ["rev-parse", "--show-toplevel"])
     if rc_top != 0 or not top_out:
-        return False, f"Not inside a git repository: {cwd}", "no repo"
+        return False, f"Not inside a git repository: {target_cwd}", "no repo"
     rel_path = str(args.get("path") or "").strip()
     if rel_path.startswith("-"):
         return False, "Invalid path starting with '-' (flag injection blocked).", "blocked"
     if rel_path:
-        abs_check = resolve_path(cwd, rel_path)
+        abs_check = resolve_path(target_cwd, rel_path)
         top_abs = os.path.realpath(top_out)
         if not (os.path.realpath(abs_check) == top_abs or os.path.realpath(abs_check).startswith(top_abs + os.sep)):
             return False, f"Path escapes git repository: {rel_path}", "blocked"
-        rel_path = os.path.relpath(abs_check, cwd)
+        rel_path = os.path.relpath(abs_check, target_cwd)
     try:
         if action == "status":
-            rc, out, err = _git_run(cwd, ["status", "--short", "--branch"])
+            rc, out, err = _git_run(target_cwd, ["status", "--short", "--branch"])
             body = out or err or "(clean)"
             return rc == 0, body[:MAX_TOOL_OUT_CHARS], f"status ({len(body.splitlines())} lines)"
         if action == "branch":
-            rc, out, err = _git_run(cwd, ["branch", "-vv"])
+            rc, out, err = _git_run(target_cwd, ["branch", "-vv"])
             body = out or err or "(no branches)"
             return rc == 0, body[:MAX_TOOL_OUT_CHARS], "branches"
         if action == "log":
@@ -1662,7 +1688,7 @@ def tool_git_ops(st, cwd, args, tmp_dir, session):
                 lim = max(1, min(int(args.get("limit") or 10), 30))
             except (ValueError, TypeError):
                 lim = 10
-            rc, out, err = _git_run(cwd, ["log", f"-n{lim}", "--oneline", "--decorate"])
+            rc, out, err = _git_run(target_cwd, ["log", f"-n{lim}", "--oneline", "--decorate"])
             body = out or err or "(no commits yet)"
             return rc == 0, body[:MAX_TOOL_OUT_CHARS], f"log (-n{lim})"
         if action == "diff":
@@ -1671,8 +1697,8 @@ def tool_git_ops(st, cwd, args, tmp_dir, session):
             if rel_path:
                 g_args.extend(["--", rel_path])
                 g_full.extend(["--", rel_path])
-            rc1, stat_out, err1 = _git_run(cwd, g_args)
-            rc2, full_out, err2 = _git_run(cwd, g_full)
+            rc1, stat_out, err1 = _git_run(target_cwd, g_args)
+            rc2, full_out, err2 = _git_run(target_cwd, g_full)
             if rc1 != 0 and rc2 != 0:
                 return False, err2 or err1 or "git diff failed", "diff err"
             if not full_out:
@@ -1685,7 +1711,7 @@ def tool_git_ops(st, cwd, args, tmp_dir, session):
             if st.no_exec:
                 return True, "PLAN_ONLY: git checkpoint skipped (--no-exec).", "skipped"
             msg = f"tbrowser-checkpoint-{session}-{now_iso()}"
-            rc, sha, err = _git_run(cwd, ["stash", "create", msg])
+            rc, sha, err = _git_run(target_cwd, ["stash", "create", msg])
             if rc != 0:
                 return False, err or "git stash create failed", "err"
             if not sha:
@@ -1700,10 +1726,10 @@ def tool_git_ops(st, cwd, args, tmp_dir, session):
                 return False, "git_ops restore_file requires 'path'.", "missing path"
             if st.no_exec:
                 return True, f"PLAN_ONLY: restore_file skipped for {rel_path}.", "skipped"
-            abs_p = resolve_path(cwd, rel_path)
+            abs_p = resolve_path(target_cwd, rel_path)
             if os.path.isfile(abs_p):
                 save_backup_checkpoint(tmp_dir, session, abs_p)
-            rc, _, err = _git_run(cwd, ["checkout", "--", rel_path])
+            rc, _, err = _git_run(target_cwd, ["checkout", "--", rel_path])
             if rc != 0:
                 return False, err or f"Failed to restore {rel_path}", "err"
             return True, f"Restored {rel_path} from HEAD (previous version saved in undo stack).", f"restored {rel_path}"
@@ -3045,6 +3071,7 @@ def run_turn(st, prompt, attachments=None, inspect_mode=False, inspect_root="", 
                             active_msgs.append({"role": "tool", "tool_call_id": tc_id, "content": "User declined to run this root command."})
                             continue
                     print(red(f"│  [streaming live]"))
+                    ensure_valid_cwd(st)
                     rc, out, ms = exec_shell_cmd(cmd_str, st.cwd, as_root=(not escalated), stream=True)
                     print(red(f"└─ exit {rc} ({ms}ms)"))
                     real_exec_counts["root"] += 1
@@ -3077,6 +3104,7 @@ def run_turn(st, prompt, attachments=None, inspect_mode=False, inspect_root="", 
                             active_msgs.append({"role": "tool", "tool_call_id": tc_id, "content": "User declined this command."})
                             continue
                     print(green(f"│  [streaming live]"))
+                    ensure_valid_cwd(st)
                     rc, out, ms = exec_shell_cmd(cmd_str, st.cwd, as_root=False, stream=True)
                     print(green(f"└─ exit {rc} ({ms}ms)"))
                     real_exec_counts["shell"] += 1
@@ -3180,7 +3208,9 @@ def run_turn(st, prompt, attachments=None, inspect_mode=False, inspect_root="", 
 
             elif fn_name == "git_ops":
                 act_g = str(args.get("action") or "status").strip().lower()
-                print(dim(f"┌─ [{step_lbl}] ") + cyan("GIT") + dim(f" {act_g}"))
+                rp_lbl = str(args.get("repo_path") or "").strip()
+                hdr_g = f" {act_g}" + (f" ({rp_lbl})" if rp_lbl else "")
+                print(dim(f"┌─ [{step_lbl}] ") + cyan("GIT") + dim(hdr_g))
                 ok, res_g, meta_g = tool_git_ops(st, st.cwd, args, st.tmp_dir, st.session)
                 print((green("└─ ✓ ") + dim(meta_g)) if ok else (red("└─ ✗ ") + red(res_g)))
                 real_exec_counts["other"] += 1

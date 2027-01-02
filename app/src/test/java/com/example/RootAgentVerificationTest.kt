@@ -2118,6 +2118,104 @@ sys.exit(p.returncode or 0)
             dir.deleteRecursively()
         }
     }
+
+    @Test
+    fun testDeletedCwdFallbackAndGitOpsRepoPath() {
+        val dir = Files.createTempDirectory("tbrowser_cwd_git_test").toFile()
+        val fakeHome = File(dir, "home").apply { mkdirs() }
+        val doomedDir = File(fakeHome, "doomed_work").apply { mkdirs() }
+        val otherRepo = File(fakeHome, "other_repo").apply { mkdirs() }
+        val tmpDir = File(dir, "tmp").apply { mkdirs() }
+
+        // Initialize a real git repo in a separate folder under fake HOME
+        val repoFile = File(otherRepo, "hello.txt").apply { writeText("v1\n") }
+        fun runGit(vararg args: String) {
+            val p = ProcessBuilder("git", *args).directory(otherRepo).redirectErrorStream(true).start()
+            p.inputStream.bufferedReader().readText()
+            p.waitFor()
+        }
+        runGit("init")
+        runGit("config", "user.email", "test@example.com")
+        runGit("config", "user.name", "Test User")
+        runGit("add", ".")
+        runGit("commit", "-m", "other repo initial")
+        repoFile.writeText("v2\n")
+
+        val capturedReqs = CopyOnWriteArrayList<String>()
+        val stepCounter = AtomicInteger(0)
+        val doomedAbs = doomedDir.absolutePath
+        val otherRepoAbs = otherRepo.absolutePath
+
+        val llmServer = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        val llmPort = llmServer.address.port
+        llmServer.createContext("/v1beta/openai/chat/completions") { ex ->
+            val reqBody = ex.requestBody.bufferedReader(StandardCharsets.UTF_8).readText()
+            capturedReqs.add(reqBody)
+            val n = stepCounter.incrementAndGet()
+            val respJson = when (n) {
+                // Step 1: delete the active cwd via run_shell
+                1 -> """{"choices":[{"message":{"role":"assistant","content":"","tool_calls":[{"id":"s1","type":"function","function":{"name":"run_shell","arguments":"{\"command\":\"rm -rf ${doomedAbs.replace("\\", "\\\\")}\",\"reason\":\"remove active cwd\"}"}}]}}],"usage":{"total_tokens":20}}"""
+                // Step 2: run pwd in the now-deleted cwd -> must fall back to HOME without Errno 2!
+                2 -> """{"choices":[{"message":{"role":"assistant","content":"","tool_calls":[{"id":"s2","type":"function","function":{"name":"run_shell","arguments":"{\"command\":\"pwd\",\"reason\":\"check fallback cwd\"}"}}]}}],"usage":{"total_tokens":20}}"""
+                // Step 3: inspect git repo in another directory using ~/other_repo, absolute path, missing path, and flag-injection path
+                3 -> """{"choices":[{"message":{"role":"assistant","content":"","tool_calls":[
+                    {"id":"g1","type":"function","function":{"name":"git_ops","arguments":"{\"action\":\"status\",\"repo_path\":\"~/other_repo\"}"}},
+                    {"id":"g2","type":"function","function":{"name":"git_ops","arguments":"{\"action\":\"diff\",\"repo_path\":\"${otherRepoAbs.replace("\\", "\\\\")}\"}"}},
+                    {"id":"g3","type":"function","function":{"name":"git_ops","arguments":"{\"action\":\"log\",\"repo_path\":\"~/other_repo\",\"limit\":5}"}},
+                    {"id":"g4","type":"function","function":{"name":"git_ops","arguments":"{\"action\":\"status\",\"repo_path\":\"~/does_not_exist\"}"}},
+                    {"id":"g5","type":"function","function":{"name":"git_ops","arguments":"{\"action\":\"status\",\"repo_path\":\"-C\"}"}}
+                ]}}],"usage":{"total_tokens":40}}"""
+                else -> """{"choices":[{"message":{"role":"assistant","content":"Deleted CWD fallback and git_ops repo_path verified."}}],"usage":{"total_tokens":15}}"""
+            }
+            val bytes = respJson.toByteArray(StandardCharsets.UTF_8)
+            ex.responseHeaders.add("Content-Type", "application/json")
+            ex.sendResponseHeaders(200, bytes.size.toLong())
+            ex.responseBody.use { it.write(bytes) }
+        }
+        llmServer.start()
+
+        try {
+            val scriptFile = writeScript(dir)
+            val env = mapOf(
+                "HOME" to fakeHome.absolutePath,
+                "GEMINI_API_KEY" to "AIzaSyCwdGitKey123456",
+                "GEMINI_API_BASE" to "http://127.0.0.1:$llmPort/v1beta/openai",
+                "GEMINI_MODEL" to "gemini-4-hydrogen",
+                "TBROWSER_AGENT_TMP" to tmpDir.absolutePath,
+                "TBROWSER_AGENT_CONF" to File(dir, "missing.env").absolutePath,
+            )
+
+            val p = ProcessBuilder(
+                "bash", scriptFile.absolutePath,
+                "-r", "-a", "test deleted cwd and repo_path", "--yes-all", "--no-think",
+                "--cwd", doomedAbs, "--session", "cwd_git_e2e",
+            ).redirectErrorStream(true).apply { environment().putAll(env) }.start()
+            val out = p.inputStream.bufferedReader(StandardCharsets.UTF_8).readText()
+            assertEquals("Agent run failed:\n$out", 0, p.waitFor())
+            assertFalse("doomed_work should be deleted", doomedDir.exists())
+            assertTrue("Expected deleted CWD fallback notice:\n$out",
+                out.contains("no longer exists; fell back to ~"))
+            assertTrue("Expected pwd to print fallback HOME (${fakeHome.absolutePath}):\n$out",
+                out.contains(fakeHome.absolutePath))
+            assertFalse("Must NOT crash with Errno 2:\n$out", out.contains("Errno 2"))
+
+            val joined = capturedReqs.joinToString("\n")
+            assertTrue("Expected git_ops status via ~/other_repo to see modified hello.txt:\n$joined",
+                joined.contains("M hello.txt"))
+            assertTrue("Expected git_ops diff via absolute repo_path to show +v2:\n$joined",
+                joined.contains("+v2"))
+            assertTrue("Expected git_ops log via ~/other_repo to show commit message:\n$joined",
+                joined.contains("other repo initial"))
+            assertTrue("Expected missing repo_path error:\n$joined",
+                joined.contains("repo_path is not an existing directory"))
+            assertTrue("Expected repo_path flag-injection block:\n$joined",
+                joined.contains("Invalid repo_path starting with '-'"))
+        } finally {
+            llmServer.stop(0)
+            dir.deleteRecursively()
+        }
+    }
 }
+
 
 

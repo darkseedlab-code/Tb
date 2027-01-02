@@ -319,4 +319,147 @@ class PublicPkgVerificationTest {
             dir.deleteRecursively()
         }
     }
+
+    @Test
+    fun sameVersionDifferentSha256TriggersUpgradeWithoutForce() {
+        val dir = Files.createTempDirectory("tb_pkg_sha_samever_").toFile()
+        val pkgDir = File(dir, "pkg_state").apply { mkdirs() }
+        val binDir = File(dir, "bin").apply { mkdirs() }
+        val targetBin = File(binDir, "tbrowser")
+
+        val baseCliScript = TermuxCliScriptGenerator.generateTermuxBashCliScript(8765)
+        val sameVer = TermuxCliScriptGenerator.CLI_VERSION
+        // Remote CLI keeps the EXACT same CLI_VERSION string, only adds a new commit marker comment
+        val commit1CliRaw = (baseCliScript + "\n# commit-marker-v1\n").toByteArray(StandardCharsets.UTF_8)
+        val commit2CliRaw = (baseCliScript + "\n# commit-marker-v2\n").toByteArray(StandardCharsets.UTF_8)
+
+        val bundleBase = TermuxPkgGenerator.buildPublicBundle(port = 8765, repo = "", commitSha = "aaa111", apkSizeBytes = 32_000_000L)
+        val docs1Raw = bundleBase.docs.rawBytes
+        val docs2Raw = String(docs1Raw, StandardCharsets.UTF_8)
+            .replace("\"commit\": \"aaa111\"", "\"commit\": \"bbb222\"")
+            .let { if (it.contains("bbb222")) it else it.replaceFirst("{", "{\"rev\": \"bbb222\", ") }
+            .toByteArray(StandardCharsets.UTF_8)
+
+        fun makeArt(name: String, file: String, raw: ByteArray): TermuxPkgGenerator.PkgArtifact {
+            val gz = TermuxPkgGenerator.gzipBytes(raw)
+            return TermuxPkgGenerator.PkgArtifact(
+                name = name,
+                fileName = file,
+                version = sameVer,
+                description = "Same-version test artifact",
+                rawBytes = raw,
+                gzipBytes = gz,
+                rawSha256 = TermuxPkgGenerator.sha256Hex(raw),
+                sha256 = TermuxPkgGenerator.sha256Hex(gz)
+            )
+        }
+
+        val activeCli = java.util.concurrent.atomic.AtomicReference(makeArt(TermuxPkgGenerator.CLI_PKG_NAME, TermuxPkgGenerator.CLI_PKG_FILE, commit1CliRaw))
+        val activeDocs = java.util.concurrent.atomic.AtomicReference(makeArt(TermuxPkgGenerator.DOCS_PKG_NAME, TermuxPkgGenerator.DOCS_PKG_FILE, docs1Raw))
+        val activeEtag = java.util.concurrent.atomic.AtomicReference("\"etag-c1\"")
+        val cliDlHits = AtomicInteger(0)
+        val docsDlHits = AtomicInteger(0)
+
+        val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        val port = server.address.port
+        val idxHandler: (com.sun.net.httpserver.HttpExchange) -> Unit = { ex ->
+            val etag = activeEtag.get()
+            val inm = ex.requestHeaders.getFirst("If-None-Match")?.trim()
+            if (inm == etag) {
+                ex.responseHeaders.add("ETag", etag)
+                ex.sendResponseHeaders(304, -1)
+                ex.close()
+            } else {
+                val idxJson = TermuxPkgGenerator.buildPublicIndexJson(
+                    repo = "",
+                    appVersion = sameVer,
+                    commitSha = etag,
+                    cli = activeCli.get(),
+                    docs = activeDocs.get(),
+                    apkSizeBytes = 32_000_000L,
+                    apkSha256 = "deadbeef"
+                )
+                val bytes = idxJson.toByteArray(StandardCharsets.UTF_8)
+                ex.responseHeaders.add("Content-Type", "application/json")
+                ex.responseHeaders.add("ETag", etag)
+                ex.sendResponseHeaders(200, bytes.size.toLong())
+                ex.responseBody.use { it.write(bytes) }
+            }
+        }
+        server.createContext("/pkg/index.json", idxHandler)
+        server.createContext("/pkg/${TermuxPkgGenerator.PUBLIC_INDEX_FILE}", idxHandler)
+        server.createContext("/pkg/${TermuxPkgGenerator.CLI_PKG_FILE}") { ex ->
+            cliDlHits.incrementAndGet()
+            val bytes = activeCli.get().gzipBytes
+            ex.responseHeaders.add("Content-Type", "application/gzip")
+            ex.sendResponseHeaders(200, bytes.size.toLong())
+            ex.responseBody.use { it.write(bytes) }
+        }
+        server.createContext("/pkg/${TermuxPkgGenerator.DOCS_PKG_FILE}") { ex ->
+            docsDlHits.incrementAndGet()
+            val bytes = activeDocs.get().gzipBytes
+            ex.responseHeaders.add("Content-Type", "application/gzip")
+            ex.sendResponseHeaders(200, bytes.size.toLong())
+            ex.responseBody.use { it.write(bytes) }
+        }
+        server.start()
+
+        try {
+            targetBin.writeText(baseCliScript, StandardCharsets.UTF_8)
+            targetBin.setExecutable(true)
+
+            fun runCli(vararg args: String): Pair<Int, String> {
+                val pb = ProcessBuilder(listOf("bash", targetBin.absolutePath) + args)
+                    .directory(dir)
+                    .redirectErrorStream(true)
+                pb.environment()["TBROWSER_PORT"] = port.toString()
+                pb.environment()["TBROWSER_HOST"] = "127.0.0.1"
+                pb.environment()["TBROWSER_PKG_DIR"] = pkgDir.absolutePath
+                pb.environment()["TBROWSER_UPDATE_CONF"] = File(dir, "missing_ota.conf").absolutePath
+                pb.environment()["PREFIX"] = dir.absolutePath
+                val p = pb.start()
+                val out = p.inputStream.bufferedReader(StandardCharsets.UTF_8).readText()
+                return p.waitFor() to out
+            }
+
+            assertEquals(0, runCli("pkg", "repo", "http://127.0.0.1:$port/pkg").first)
+
+            // Phase 1: Untracked local CLI with SAME version (v8.5.0) but different SHA-256 -> `pkg all` auto-upgrades!
+            val (cUpd, oUpd) = runCli("pkg", "update")
+            assertEquals("pkg update failed:\n$oUpd", 0, cUpd)
+            assertTrue("Expected 2 same-version upgradable pkgs:\n$oUpd", oUpd.contains("2 package(s) can be upgraded"))
+
+            val (cAll1, oAll1) = runCli("pkg", "all")
+            assertEquals("pkg all (phase 1) failed:\n$oAll1", 0, cAll1)
+            assertTrue("Expected commit-marker-v1 installed without --force", targetBin.readText().contains("# commit-marker-v1"))
+            assertEquals(1, cliDlHits.get())
+            assertEquals(1, docsDlHits.get())
+
+            // Follow-up `pkg upgrade` sees identical SHA-256 -> 0 B downloaded
+            val (cNoop1, oNoop1) = runCli("pkg", "upgrade")
+            assertEquals("pkg upgrade noop failed:\n$oNoop1", 0, cNoop1)
+            assertTrue("Expected 0 B downloaded:\n$oNoop1", oNoop1.contains("0 B downloaded"))
+            assertEquals(1, cliDlHits.get())
+
+            // Phase 2: New commit keeps SAME version (v8.5.0), changes SHA-256 -> `pkg upgrade` auto-upgrades!
+            activeCli.set(makeArt(TermuxPkgGenerator.CLI_PKG_NAME, TermuxPkgGenerator.CLI_PKG_FILE, commit2CliRaw))
+            activeDocs.set(makeArt(TermuxPkgGenerator.DOCS_PKG_NAME, TermuxPkgGenerator.DOCS_PKG_FILE, docs2Raw))
+            activeEtag.set("\"etag-c2\"")
+
+            val (cList, oList) = runCli("pkg", "update")
+            assertEquals(0, cList)
+            assertTrue("Expected same-version commit-v2 flagged upgradable:\n$oList", oList.contains("2 package(s) can be upgraded"))
+
+            val (cUp2, oUp2) = runCli("pkg", "upgrade")
+            assertEquals("pkg upgrade (phase 2) failed:\n$oUp2", 0, cUp2)
+            assertTrue("Expected commit-marker-v2 installed without --force", targetBin.readText().contains("# commit-marker-v2"))
+            assertTrue("Expected docs.json updated to rev bbb222", File(pkgDir, "docs.json").readText().contains("bbb222"))
+            assertEquals(2, cliDlHits.get())
+            assertEquals(2, docsDlHits.get())
+        } finally {
+            server.stop(0)
+            dir.deleteRecursively()
+        }
+    }
 }
+
