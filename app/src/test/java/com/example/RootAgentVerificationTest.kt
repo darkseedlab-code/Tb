@@ -11,6 +11,7 @@ import java.net.InetSocketAddress
 import java.nio.charset.StandardCharsets
 import java.nio.file.Files
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 
 class RootAgentVerificationTest {
@@ -137,10 +138,9 @@ exit 0
         try {
             val scriptFile = writeScript(dir)
             val envMap = mapOf(
-                "GROQ_API_KEY" to "gsk_test_only_123456",
-                "GROQ_API_BASE" to "http://127.0.0.1:$llmPort/v1",
-                "GROQ_MODEL" to "openai/gpt-oss-120b",
-                "AGENT_PROVIDER" to "groq",
+                "GEMINI_API_KEY" to "AIzaSyTestOnly123456",
+                "GEMINI_API_BASE" to "http://127.0.0.1:$llmPort/v1",
+                "GEMINI_MODEL" to "gemini-4-hydrogen",
                 "TBROWSER_PORT" to trapPort.toString(),
                 "TBROWSER_AGENT_TMP" to tmpDir.absolutePath,
                 "TBROWSER_AGENT_CONF" to File(dir, "missing.env").absolutePath,
@@ -289,10 +289,9 @@ sys.exit(p.returncode or 0)
                 .redirectErrorStream(true)
             pb.environment().putAll(
                 mapOf(
-                    "GROQ_API_KEY" to "gsk_test_pty_123456",
-                    "GROQ_API_BASE" to "http://127.0.0.1:$llmPort/v1",
-                    "GROQ_MODEL" to "openai/gpt-oss-120b",
-                    "AGENT_PROVIDER" to "groq",
+                    "GEMINI_API_KEY" to "AIzaSyTestPty123456",
+                    "GEMINI_API_BASE" to "http://127.0.0.1:$llmPort/v1",
+                    "GEMINI_MODEL" to "gemini-4-hydrogen",
                     "TBROWSER_AGENT_TMP" to tmpDir.absolutePath,
                     "TBROWSER_AGENT_CONF" to File(dir, "missing.env").absolutePath,
                     "PATH" to "${fakeBin.absolutePath}:${System.getenv("PATH")}",
@@ -395,21 +394,18 @@ sys.exit(p.returncode or 0)
         }
         docServer.start()
 
-        // Primary Gemini returns 503 on all models -> must auto-failover to Groq!
+        // Primary Gemini key returns 503 -> must auto-rotate to backup Gemini key #2 on SAME strong model!
         val geminiServer = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
         val geminiPort = geminiServer.address.port
         geminiServer.createContext("/v1beta/openai/chat/completions") { ex ->
-            ex.requestBody.readBytes()
-            val err = """[{"error":{"code":503,"message":"high demand","status":"UNAVAILABLE"}}]""".toByteArray()
-            ex.sendResponseHeaders(503, err.size.toLong())
-            ex.responseBody.use { it.write(err) }
-        }
-        geminiServer.start()
-
-        val groqServer = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
-        val groqPort = groqServer.address.port
-        groqServer.createContext("/v1/chat/completions") { ex ->
+            val auth = ex.requestHeaders.getFirst("Authorization") ?: ""
             val body = ex.requestBody.bufferedReader(StandardCharsets.UTF_8).readText()
+            if (auth.contains("AIzaSyPrimaryKey111111")) {
+                val err = """[{"error":{"code":503,"message":"high demand","status":"UNAVAILABLE"}}]""".toByteArray()
+                ex.sendResponseHeaders(503, err.size.toLong())
+                ex.responseBody.use { it.write(err) }
+                return@createContext
+            }
             seenRequests.add(body)
             val s = turn.incrementAndGet()
             val resp = if (s == 1) {
@@ -434,7 +430,7 @@ sys.exit(p.returncode or 0)
             } else {
                 """{
                     "usage": {"prompt_tokens": 300, "completion_tokens": 100, "total_tokens": 400},
-                    "choices": [{"message": {"role": "assistant", "content": "Ultra failover & undo succeeded!"}}]
+                    "choices": [{"message": {"role": "assistant", "content": "Ultra multi-key rotation & undo succeeded!"}}]
                 }"""
             }
             val bytes = resp.toByteArray(StandardCharsets.UTF_8)
@@ -442,18 +438,14 @@ sys.exit(p.returncode or 0)
             ex.sendResponseHeaders(200, bytes.size.toLong())
             ex.responseBody.use { it.write(bytes) }
         }
-        groqServer.start()
+        geminiServer.start()
 
         try {
             val scriptFile = writeScript(dir)
             val envMap = mapOf(
-                "GEMINI_API_KEY" to "AQ_test_gemini_123456",
+                "GEMINI_API_KEYS" to "AIzaSyPrimaryKey111111,AIzaSyBackupKey222222",
                 "GEMINI_API_BASE" to "http://127.0.0.1:$geminiPort/v1beta/openai",
                 "GEMINI_MODEL" to "gemini-4-hydrogen",
-                "GROQ_API_KEY" to "gsk_test_groq_123456",
-                "GROQ_API_BASE" to "http://127.0.0.1:$groqPort/v1",
-                "GROQ_MODEL" to "openai/gpt-oss-120b",
-                "AGENT_PROVIDER" to "gemini",
                 "TBROWSER_PORT" to trapPort.toString(),
                 "TBROWSER_AGENT_TMP" to tmpDir.absolutePath,
                 "TBROWSER_AGENT_CONF" to File(dir, "missing.env").absolutePath,
@@ -470,7 +462,7 @@ sys.exit(p.returncode or 0)
             assertEquals("Ultra run failed:\n$out", 0, p.waitFor())
 
             assertTrue("Trap :8765 server MUST have 0 hits even via fetch_url, got: $trapHits", trapHits.isEmpty())
-            assertTrue("Expected cross-provider auto-failover to Groq:\n$out", out.contains("auto-failover to groq/"))
+            assertTrue("Expected multi-key Gemini rotation to key #2:\n$out", out.contains("rotating to key #2"))
             assertTrue("Expected AGENTS.md auto-injected in system prompt", seenRequests[0].contains("Always prefer surgical edits."))
             assertTrue("Expected glob_files matched note.txt", seenRequests[1].contains("note.txt"))
             assertTrue("Expected fetch_url stripped HTML to UltraDocs", seenRequests[1].contains("UltraDocs"))
@@ -478,7 +470,7 @@ sys.exit(p.returncode or 0)
             assertTrue("Expected loop-guard triggered on 3rd identical list_dir:\n$out", out.contains("Loop-guard intercepted"))
             assertEquals("undo_last_edit should restore note.txt back to alpha", "alpha\n", File(workspace, "note.txt").readText())
             assertTrue("Expected token total footer (1,134 tokens):\n$out", out.contains("1,134 tokens"))
-            assertTrue("Expected final answer:\n$out", out.contains("Ultra failover & undo succeeded!"))
+            assertTrue("Expected final answer:\n$out", out.contains("Ultra multi-key rotation & undo succeeded!"))
 
             // Verify unified CLI commands: sessions, root-history, doctor
             fun runCli(vararg args: String): String {
@@ -492,14 +484,13 @@ sys.exit(p.returncode or 0)
             val sessionsOut = runCli("agent", "sessions")
             assertTrue("agent sessions should list [root] ultra_s:\n$sessionsOut", sessionsOut.contains("[root]") && sessionsOut.contains("ultra_s"))
             val rhOut = runCli("agent", "root-history", "5", "ultra_s")
-            assertTrue("agent root-history should show Ultra failover:\n$rhOut", rhOut.contains("Ultra failover"))
+            assertTrue("agent root-history should show Ultra multi-key rotation:\n$rhOut", rhOut.contains("Ultra multi-key rotation"))
             val docOut = runCli("agent", "doctor")
-            assertTrue("agent doctor should show dual-provider failover active:\n$docOut", docOut.contains("Dual-provider auto-failover ACTIVE"))
+            assertTrue("agent doctor should show multi-key Gemini rotation active:\n$docOut", docOut.contains("Multi-key Gemini auto-rotation ACTIVE"))
         } finally {
             trapServer.stop(0)
             docServer.stop(0)
             geminiServer.stop(0)
-            groqServer.stop(0)
             dir.deleteRecursively()
         }
     }
@@ -555,10 +546,9 @@ sys.exit(p.returncode or 0)
             ).redirectErrorStream(true)
             pb.environment().putAll(
                 mapOf(
-                    "GROQ_API_KEY" to "gsk_test_autoroot_123456",
-                    "GROQ_API_BASE" to "http://127.0.0.1:$llmPort/v1",
-                    "GROQ_MODEL" to "openai/gpt-oss-120b",
-                    "AGENT_PROVIDER" to "groq",
+                    "GEMINI_API_KEY" to "AIzaSyTestAutoroot123456",
+                    "GEMINI_API_BASE" to "http://127.0.0.1:$llmPort/v1",
+                    "GEMINI_MODEL" to "gemini-4-hydrogen",
                     "TBROWSER_AGENT_TMP" to tmpDir.absolutePath,
                     "TBROWSER_AGENT_CONF" to File(dir, "missing.env").absolutePath,
                     "PATH" to "${fakeBin.absolutePath}:${System.getenv("PATH")}",
@@ -771,10 +761,9 @@ sys.exit(p.returncode or 0)
             ).redirectErrorStream(true)
             pb.environment().putAll(
                 mapOf(
-                    "GROQ_API_KEY" to "gsk_test_lock_123456",
-                    "GROQ_API_BASE" to "http://127.0.0.1:$llmPort/v1",
-                    "GROQ_MODEL" to "openai/gpt-oss-120b",
-                    "AGENT_PROVIDER" to "groq",
+                    "GEMINI_API_KEY" to "AIzaSyTestLock123456",
+                    "GEMINI_API_BASE" to "http://127.0.0.1:$llmPort/v1",
+                    "GEMINI_MODEL" to "gemini-4-hydrogen",
                     "TBROWSER_AGENT_TMP" to tmpDir.absolutePath,
                     "TBROWSER_AGENT_CONF" to File(dir, "missing.env").absolutePath,
                 )
@@ -839,10 +828,9 @@ sys.exit(p.returncode or 0)
         try {
             val scriptFile = writeScript(dir)
             val envMap = mapOf(
-                "GROQ_API_KEY" to "gsk_test_unlim_123456",
-                "GROQ_API_BASE" to "http://127.0.0.1:$llmPort/v1",
-                "GROQ_MODEL" to "openai/gpt-oss-120b",
-                "AGENT_PROVIDER" to "groq",
+                "GEMINI_API_KEY" to "AIzaSyTestUnlim123456",
+                "GEMINI_API_BASE" to "http://127.0.0.1:$llmPort/v1",
+                "GEMINI_MODEL" to "gemini-4-hydrogen",
                 "TBROWSER_AGENT_TMP" to tmpDir.absolutePath,
                 "TBROWSER_AGENT_CONF" to File(dir, "missing.env").absolutePath,
             )
@@ -1758,4 +1746,216 @@ sys.exit(p.returncode or 0)
             dir.deleteRecursively()
         }
     }
+
+    @Test
+    fun rateLimit429_fastFailsRotatesKeysThenModelsAndPersistsCooldown() {
+        val dir = Files.createTempDirectory("tbrowser_429_e2e").toFile()
+        val workspace = File(dir, "ws").apply { mkdirs() }
+        val tmpA = File(dir, "tmpA").apply { mkdirs() }
+        val tmpB = File(dir, "tmpB").apply { mkdirs() }
+        val tmpC = File(dir, "tmpC").apply { mkdirs() }
+        val tmpD = File(dir, "tmpD").apply { mkdirs() }
+
+        val bridgeServer = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        val bridgePort = bridgeServer.address.port
+        bridgeServer.createContext("/status") { ex ->
+            val ok = """{"status":"ok","mode":"ui","url":"https://example.com"}""".toByteArray(StandardCharsets.UTF_8)
+            ex.responseHeaders.add("Content-Type", "application/json")
+            ex.sendResponseHeaders(200, ok.size.toLong())
+            ex.responseBody.use { it.write(ok) }
+        }
+        bridgeServer.start()
+
+        val geminiModelsHit = CopyOnWriteArrayList<String>()
+        val geminiKeysHit = CopyOnWriteArrayList<String>()
+        val failAllGemini = AtomicBoolean(false)
+        val failKeyOneOnly = AtomicBoolean(false)
+
+        val modelRegex = Regex(""""model"\s*:\s*"([^"]+)"""")
+        val quota429Json = """{"error":{"code":429,"message":"You exceeded your current quota, please check your plan and billing details. Please try again in 6.2s.","status":"RESOURCE_EXHAUSTED"}}"""
+            .toByteArray(StandardCharsets.UTF_8)
+
+        val llmServer = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        val llmPort = llmServer.address.port
+        llmServer.createContext("/v1beta/openai/models") { ex ->
+            val bytes = """{"data":[{"id":"gemini-4-hydrogen"},{"id":"gemini-2.5-flash"},{"id":"gemini-3.8-flash"}]}"""
+                .toByteArray(StandardCharsets.UTF_8)
+            ex.responseHeaders.add("Content-Type", "application/json")
+            ex.sendResponseHeaders(200, bytes.size.toLong())
+            ex.responseBody.use { it.write(bytes) }
+        }
+        llmServer.createContext("/v1beta/openai/chat/completions") { ex ->
+            val auth = ex.requestHeaders.getFirst("Authorization") ?: ""
+            val body = ex.requestBody.bufferedReader(StandardCharsets.UTF_8).readText()
+            val mdl = modelRegex.find(body)?.groupValues?.get(1) ?: "unknown"
+            geminiModelsHit.add(mdl)
+            geminiKeysHit.add(auth)
+            val isKey1Quota = failKeyOneOnly.get() && auth.contains("AIzaSyKeyOne429Quota")
+            if (failAllGemini.get() || isKey1Quota || (!failKeyOneOnly.get() && mdl == "gemini-4-hydrogen")) {
+                ex.responseHeaders.add("Content-Type", "application/json")
+                ex.sendResponseHeaders(429, quota429Json.size.toLong())
+                ex.responseBody.use { it.write(quota429Json) }
+            } else {
+                val ok = """{"choices":[{"message":{"role":"assistant","content":"Solved on Gemini model $mdl"}}],"usage":{"total_tokens":42}}"""
+                    .toByteArray(StandardCharsets.UTF_8)
+                ex.responseHeaders.add("Content-Type", "application/json")
+                ex.sendResponseHeaders(200, ok.size.toLong())
+                ex.responseBody.use { it.write(ok) }
+            }
+        }
+        llmServer.start()
+
+        try {
+            val scriptFile = writeScript(dir)
+            val baseEnv = mapOf(
+                "GEMINI_API_KEY" to "AQ_test_429_123456",
+                "GEMINI_API_BASE" to "http://127.0.0.1:$llmPort/v1beta/openai",
+                "GEMINI_MODEL" to "gemini-4-hydrogen",
+                "TBROWSER_PORT" to bridgePort.toString(),
+                "TBROWSER_AGENT_CONF" to File(dir, "missing.env").absolutePath,
+            )
+
+            // Scenario A0: -r --groq cleanly rejected with exit 1
+            val pGroq = ProcessBuilder("bash", scriptFile.absolutePath, "-r", "--groq", "-a", "test")
+                .redirectErrorStream(true).apply { environment().putAll(baseEnv) }.start()
+            val outGroq = pGroq.inputStream.bufferedReader(StandardCharsets.UTF_8).readText()
+            assertEquals("Expected -r --groq to exit 1:\n$outGroq", 1, pGroq.waitFor())
+            assertTrue("Expected Groq removed message:\n$outGroq", outGroq.contains("removed"))
+
+            // Scenario A1: Root agent hits quota 429 on gemini-4-hydrogen -> fast-switches to gemini-2.5-flash & persists per-key cooldown
+            geminiModelsHit.clear()
+            val tA1 = System.currentTimeMillis()
+            val pA1 = ProcessBuilder(
+                "bash", scriptFile.absolutePath,
+                "-r", "-a", "check status", "--yes-all", "--no-think",
+                "--cwd", workspace.absolutePath, "--session", "rl_a1", "--gemini",
+            ).redirectErrorStream(true).apply {
+                environment().putAll(baseEnv)
+                environment()["TBROWSER_AGENT_TMP"] = tmpA.absolutePath
+            }.start()
+            val outA1 = pA1.inputStream.bufferedReader(StandardCharsets.UTF_8).readText()
+            val elapsedA1 = System.currentTimeMillis() - tA1
+            assertEquals("Scenario A1 failed:\n$outA1", 0, pA1.waitFor())
+            assertTrue("Scenario A1 must fast-fail (<5s), took ${elapsedA1}ms:\n$outA1", elapsedA1 < 5000L)
+            assertTrue("Expected 429 quota/rate limit log:\n$outA1", outA1.contains("429 quota/rate limit"))
+            assertTrue("Expected instant model switch log:\n$outA1", outA1.contains("instantly switching to"))
+            assertTrue("Expected fallback answer:\n$outA1", outA1.contains("Solved on Gemini model gemini-2.5-flash"))
+            assertEquals(listOf("gemini-4-hydrogen", "gemini-2.5-flash"), geminiModelsHit.toList())
+
+            val cooldownFileA = File(tmpA, "tbrowser_model_cooldown.json")
+            assertTrue("Expected cooldown file created", cooldownFileA.exists())
+            assertTrue("Cooldown file missing per-key gemini:<fp>:gemini-4-hydrogen",
+                Regex("gemini:[0-9a-f]{10}:gemini-4-hydrogen").containsMatchIn(cooldownFileA.readText()))
+            val permsA = ProcessBuilder("stat", "-c", "%a", cooldownFileA.absolutePath)
+                .start().inputStream.bufferedReader().readText().trim()
+            assertEquals("Cooldown file must be chmod 600", "600", permsA)
+
+            // Scenario A2: Follow-up run skips cooled-down gemini-4-hydrogen immediately without calling it
+            geminiModelsHit.clear()
+            val pA2 = ProcessBuilder(
+                "bash", scriptFile.absolutePath,
+                "-r", "-a", "second check", "--yes-all", "--no-think",
+                "--cwd", workspace.absolutePath, "--session", "rl_a2", "--gemini",
+            ).redirectErrorStream(true).apply {
+                environment().putAll(baseEnv)
+                environment()["TBROWSER_AGENT_TMP"] = tmpA.absolutePath
+            }.start()
+            val outA2 = pA2.inputStream.bufferedReader(StandardCharsets.UTF_8).readText()
+            assertEquals("Scenario A2 failed:\n$outA2", 0, pA2.waitFor())
+            assertTrue("Expected skip cooled-down log:\n$outA2", outA2.contains("Skipping cooled-down 'gemini/gemini-4-hydrogen'"))
+            assertFalse("Must NOT call cooled-down gemini-4-hydrogen again: $geminiModelsHit", geminiModelsHit.contains("gemini-4-hydrogen"))
+
+            // Scenario B: Multi-key rotation — Key #1 hits quota 429 on gemini-4-hydrogen -> rotates to Key #2 on SAME model!
+            failKeyOneOnly.set(true)
+            geminiModelsHit.clear()
+            geminiKeysHit.clear()
+            val multiEnv = baseEnv.toMutableMap().apply {
+                remove("GEMINI_API_KEY")
+                put("GEMINI_API_KEYS", "AIzaSyKeyOne429Quota,AIzaSyKeyTwoHealthy")
+                put("TBROWSER_AGENT_TMP", tmpB.absolutePath)
+            }
+            val tB = System.currentTimeMillis()
+            val pB = ProcessBuilder(
+                "bash", scriptFile.absolutePath,
+                "-r", "-a", "multi-key rotation test", "--yes-all", "--no-think",
+                "--cwd", workspace.absolutePath, "--session", "rl_b1", "--gemini",
+            ).redirectErrorStream(true).apply { environment().putAll(multiEnv) }.start()
+            val outB = pB.inputStream.bufferedReader(StandardCharsets.UTF_8).readText()
+            val elapsedB = System.currentTimeMillis() - tB
+            assertEquals("Scenario B failed:\n$outB", 0, pB.waitFor())
+            assertTrue("Scenario B must rotate fast (<5s), took ${elapsedB}ms:\n$outB", elapsedB < 5000L)
+            assertTrue("Expected key rotation to key #2:\n$outB", outB.contains("rotating to key #2"))
+            assertTrue("Expected answer on SAME strong model gemini-4-hydrogen:\n$outB", outB.contains("Solved on Gemini model gemini-4-hydrogen"))
+            assertEquals("Must stay on gemini-4-hydrogen across both keys", listOf("gemini-4-hydrogen", "gemini-4-hydrogen"), geminiModelsHit.toList())
+
+            // Scenario B2: Follow-up run skips cooled-down Key #1 immediately and starts on Key #2 on gemini-4-hydrogen!
+            geminiModelsHit.clear()
+            geminiKeysHit.clear()
+            val pB2 = ProcessBuilder(
+                "bash", scriptFile.absolutePath,
+                "-r", "-a", "follow-up multi-key", "--yes-all", "--no-think",
+                "--cwd", workspace.absolutePath, "--session", "rl_b2", "--gemini",
+            ).redirectErrorStream(true).apply { environment().putAll(multiEnv) }.start()
+            val outB2 = pB2.inputStream.bufferedReader(StandardCharsets.UTF_8).readText()
+            assertEquals("Scenario B2 failed:\n$outB2", 0, pB2.waitFor())
+            assertTrue("Expected skip cooled-down key #1:\n$outB2", outB2.contains("Skipping cooled-down key #1"))
+            assertEquals("Should only call gemini-4-hydrogen once on healthy key #2", listOf("gemini-4-hydrogen"), geminiModelsHit.toList())
+            assertTrue("Must NOT call cooled-down Key #1: $geminiKeysHit", geminiKeysHit.none { it.contains("AIzaSyKeyOne429Quota") })
+
+            // Scenario C: Normal agent (-a) fast-switches on 429 & respects shared cooldown cache
+            failKeyOneOnly.set(false)
+            failAllGemini.set(false)
+            geminiModelsHit.clear()
+            val tC1 = System.currentTimeMillis()
+            val pC1 = ProcessBuilder(
+                "bash", scriptFile.absolutePath,
+                "-a", "normal 429 test", "--gemini", "--yes", "--no-think", "--session", "rl_c1",
+            ).redirectErrorStream(true).apply {
+                environment().putAll(baseEnv)
+                environment()["TBROWSER_AGENT_TMP"] = tmpC.absolutePath
+            }.start()
+            val outC1 = pC1.inputStream.bufferedReader(StandardCharsets.UTF_8).readText()
+            val elapsedC1 = System.currentTimeMillis() - tC1
+            assertEquals("Scenario C1 failed:\n$outC1", 0, pC1.waitFor())
+            assertTrue("Scenario C1 must fast-fail (<5s), took ${elapsedC1}ms:\n$outC1", elapsedC1 < 5000L)
+            assertTrue("Expected normal agent switch log:\n$outC1", outC1.contains("429 quota/rate limit") && outC1.contains("instantly switching to"))
+            assertTrue("Expected fallback answer:\n$outC1", outC1.contains("Solved on Gemini model gemini-2.5-flash"))
+
+            geminiModelsHit.clear()
+            val pC2 = ProcessBuilder(
+                "bash", scriptFile.absolutePath,
+                "-a", "normal cooldown skip", "--gemini", "--yes", "--no-think", "--session", "rl_c2",
+            ).redirectErrorStream(true).apply {
+                environment().putAll(baseEnv)
+                environment()["TBROWSER_AGENT_TMP"] = tmpC.absolutePath
+            }.start()
+            val outC2 = pC2.inputStream.bufferedReader(StandardCharsets.UTF_8).readText()
+            assertEquals("Scenario C2 failed:\n$outC2", 0, pC2.waitFor())
+            assertTrue("Expected normal agent skip log:\n$outC2", outC2.contains("Skipping cooled-down 'gemini/gemini-4-hydrogen'"))
+            assertFalse("Normal agent must NOT retry cooled-down model: $geminiModelsHit", geminiModelsHit.contains("gemini-4-hydrogen"))
+
+            // Scenario D: All Gemini keys & models hit quota 429 -> exits fast with actionable `key add` tip
+            failAllGemini.set(true)
+            geminiModelsHit.clear()
+            val tD = System.currentTimeMillis()
+            val pD = ProcessBuilder(
+                "bash", scriptFile.absolutePath,
+                "-r", "-a", "all quota exhausted", "--yes-all", "--no-think",
+                "--cwd", workspace.absolutePath, "--session", "rl_d", "--gemini",
+            ).redirectErrorStream(true).apply {
+                environment().putAll(baseEnv)
+                environment()["TBROWSER_AGENT_TMP"] = tmpD.absolutePath
+            }.start()
+            val outD = pD.inputStream.bufferedReader(StandardCharsets.UTF_8).readText()
+            val elapsedD = System.currentTimeMillis() - tD
+            assertEquals("Scenario D must exit 1:\n$outD", 1, pD.waitFor())
+            assertTrue("Scenario D must exit fast (<6s), took ${elapsedD}ms:\n$outD", elapsedD < 6000L)
+            assertTrue("Expected actionable key add tip:\n$outD", outD.contains("Quota exhausted") && outD.contains("key add"))
+        } finally {
+            llmServer.stop(0)
+            bridgeServer.stop(0)
+            dir.deleteRecursively()
+        }
+    }
 }
+

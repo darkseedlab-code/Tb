@@ -6,7 +6,7 @@ import com.squareup.moshi.Moshi
 import com.squareup.moshi.kotlin.reflect.KotlinJsonAdapterFactory
 
 /**
- * Modular HTTP route handler for the Groq AI Browser Agent (`/agent/...`, 6 routes).
+ * Modular HTTP route handler for the Gemini AI Browser Agent (`/agent/...`, 6 routes).
  */
 object AgentRouteHandler {
 
@@ -35,6 +35,7 @@ object AgentRouteHandler {
         val provider: String? = null,
         val apiKey: String? = null,
         val geminiApiKey: String? = null,
+        val geminiApiKeys: String? = null,
         val reset: Boolean? = null,
         val command: String? = null
     )
@@ -85,12 +86,19 @@ object AgentRouteHandler {
                 val session = queryParams["session"] ?: GroqAgentManager.DEFAULT_SESSION
                 val provider = queryParams["provider"] ?: headerProvider ?: bodyObj?.provider
                 val model = queryParams["model"] ?: bodyObj?.model ?: ""
+                val mergedGeminiKeys = listOfNotNull(
+                    bodyObj?.geminiApiKeys,
+                    headerGeminiKey,
+                    bodyObj?.geminiApiKey,
+                    headerApiKey,
+                    bodyObj?.apiKey
+                ).filter { it.isNotBlank() }.joinToString(",").ifBlank { null }
                 val body = GroqAgentManager.getStatusJson(
                     session = session,
-                    overrideKey = headerApiKey,
+                    overrideKey = null,
                     model = model,
                     provider = provider,
-                    overrideGeminiKey = headerGeminiKey ?: bodyObj?.geminiApiKey
+                    overrideGeminiKey = mergedGeminiKeys
                 )
                 RouteReply(200, "application/json; charset=utf-8", body, "Agent status ($session)")
             }
@@ -156,18 +164,23 @@ object AgentRouteHandler {
                 val session = bodyObj?.session ?: queryParams["session"] ?: GroqAgentManager.DEFAULT_SESSION
                 val provider = bodyObj?.provider ?: queryParams["provider"] ?: headerProvider
                 val model = bodyObj?.model ?: queryParams["model"] ?: ""
-                val keyOverride = headerApiKey ?: bodyObj?.apiKey
-                val geminiKeyOverride = headerGeminiKey ?: bodyObj?.geminiApiKey
+                val mergedGeminiKeys = listOfNotNull(
+                    bodyObj?.geminiApiKeys,
+                    headerGeminiKey,
+                    bodyObj?.geminiApiKey,
+                    headerApiKey,
+                    bodyObj?.apiKey
+                ).filter { it.isNotBlank() }.joinToString(",").ifBlank { null }
                 val reset = bodyObj?.reset ?: queryParams["reset"]?.toBooleanStrictOrNull() ?: false
 
                 val reply = GroqAgentManager.chatWithHistory(
                     prompt = prompt,
                     session = session,
                     model = model,
-                    overrideKey = keyOverride,
+                    overrideKey = null,
                     resetSession = reset,
                     provider = provider,
-                    overrideGeminiKey = geminiKeyOverride
+                    overrideGeminiKey = mergedGeminiKeys
                 )
                 val toolBodies = reply.toolCalls.map { (cmd, reason) ->
                     val check = GroqAgentManager.validateTbrowserCommand(cmd)

@@ -1,18 +1,17 @@
 package com.example.server
 
 /**
- * Generates the modular Groq AI Browser Agent CLI usage block and bash/python3 execution block
- * (`tbrowser -a "command prompt"` and `tbrowser agent ...`) with persistent tmp session history.
+ * Generates the modular Gemini-only AI Browser Agent CLI usage block and bash/python3 execution block
+ * (`tbrowser -a "command prompt"` and `tbrowser agent ...`) with multi-API-key rotation and persistent tmp session history.
  */
 object TermuxCliAgentCommands {
 
     fun generateAgentUsageBlock(): String = """    echo ""
-    echo "[21] Groq + Gemini AI Browser Agent (v8.5.0 • Think/Act/Observe • /tmp Memory):"
-    echo "  -a \"<prompt>\" [opts]              Run AI agent (Groq or Gemini) using ALL tbrowser tools!"
+    echo "[21] Gemini AI Browser Agent (v8.5.0 • Multi-Key Rotation • Think/Act/Observe):"
+    echo "  -a \"<prompt>\" [opts]              Run Gemini AI agent using ALL tbrowser tools!"
     echo "      --attach <file>               Attach text/log/code file for AI analysis (repeatable)"
-    echo "      --provider <gemini|groq>      Pick AI provider (or shorthand: --gemini | --groq)"
     echo "      --session <name>              Separate persistent tmp memory workspace (default: default)"
-    echo "      --model <model_id>            Model override (gemini-4-hydrogen | openai/gpt-oss-120b)"
+    echo "      --model <model_id>            Model override (default: gemini-4-hydrogen)"
     echo "      --think | --no-think          Show live Thinking -> Act -> Observe loop (default: ON)"
     echo "      --steps <n|unlimited>         Optional step cap (default: unlimited — runs until done!)"
     echo "      --no-limit                    Explicitly run with unlimited steps"
@@ -20,23 +19,25 @@ object TermuxCliAgentCommands {
     echo "      --yes-all | --allow-privileged Also auto-run privileged commands (root/nh-exec/install/clear)"
     echo "      --no-exec                     Plan/suggest commands only without executing"
     echo "      --new | --fresh               Reset session memory before running this prompt"
-    echo "  agent key <gsk_...>               Save Groq API key securely (chmod 600, ~/.config/tbrowser)"
-    echo "  agent gemini-key <AIza...>        Save Gemini API key securely (chmod 600, ~/.config/tbrowser)"
-    echo "  agent provider [gemini|groq]      Show or switch default AI provider"
-    echo "  agent config [key] [model]        Configure Groq API key & default model"
-    echo "  agent model <model_id> | models   Set model or list live models (models [gemini|groq])"
-    echo "  agent status [session]            Show provider, models, tmp history path & masked keys"
+    echo "  agent key <k1[,k2,...]>           Save Gemini API key(s) securely (chmod 600, ~/.config/tbrowser)"
+    echo "  agent key add <AIza...>           Add an extra Gemini API key to the auto-rotation pool"
+    echo "  agent keys | agent key list       List all masked Gemini keys & cooldown status"
+    echo "  agent key remove <#|prefix>       Remove a key from the pool by index or prefix"
+    echo "  agent key clear                   Clear all saved Gemini API keys"
+    echo "  agent config [keys] [model]       Configure Gemini API key(s) & default model"
+    echo "  agent model <model_id> | models   Set Gemini model or list live models"
+    echo "  agent status [session]            Show model, key pool, tmp history path & masked keys"
     echo "  agent history [n] [session]       View saved browser agent history from tmp"
     echo "  agent root-history [n] [session]  View saved OpenCode root agent history from tmp"
     echo "  agent reports [n]                 List saved -i inspection reports (chmod 600)"
     echo "  agent undo [session]              Revert last OpenCode root agent file edit checkpoint"
     echo "  agent sessions | agent clear [s]  List or clear sessions (clear root|reports|all|<s)"
-    echo "  agent doctor                      Check python3, bash, su, git, keys, reports & :8765 server"
+    echo "  agent doctor                      Check python3, bash, su, git, key pool, reports & :8765 server"
 """
 
     fun generateAgentCaseBlock(): String {
         val d = "$"
-        return """    # ===== [21] Groq AI Browser Agent (Persistent /tmp Memory, v7.0!) =====
+        return """    # ===== [21] Gemini-Only Multi-Key AI Browser Agent (Persistent /tmp Memory, v8.5.0!) =====
     -a|--agent|ask|agent)
         if [ "${d}cmd" != "agent" ]; then
             for _tb_chk in "${d}@"; do
@@ -71,27 +72,21 @@ object TermuxCliAgentCommands {
             done
             printf '%s' "/tmp"
         }
-        # Load saved agent config without overriding explicit environment variables
+        # Load saved Gemini agent config without overriding explicit environment variables
         _tb_load_agent_conf() {
+            local _env_gkey="${d}GEMINI_API_KEY"
+            local _env_gkeys="${d}GEMINI_API_KEYS"
             if [ -f "${d}tb_agent_conf" ]; then
                 while IFS='=' read -r _k _v || [ -n "${d}_k" ]; do
                     case "${d}_k" in
                         ""|\#*) continue ;;
-                        GROQ_API_KEY)
-                            _v="${d}{_v#\"}"; _v="${d}{_v%\"}"; _v="${d}{_v#\'}"; _v="${d}{_v%\'}"
-                            [ -z "${d}GROQ_API_KEY" ] && GROQ_API_KEY="${d}_v"
-                            ;;
-                        GROQ_MODEL)
-                            _v="${d}{_v#\"}"; _v="${d}{_v%\"}"; _v="${d}{_v#\'}"; _v="${d}{_v%\'}"
-                            [ -z "${d}GROQ_MODEL" ] && GROQ_MODEL="${d}_v"
-                            ;;
-                        GROQ_API_BASE)
-                            _v="${d}{_v#\"}"; _v="${d}{_v%\"}"; _v="${d}{_v#\'}"; _v="${d}{_v%\'}"
-                            [ -z "${d}GROQ_API_BASE" ] && GROQ_API_BASE="${d}_v"
-                            ;;
                         GEMINI_API_KEY)
                             _v="${d}{_v#\"}"; _v="${d}{_v%\"}"; _v="${d}{_v#\'}"; _v="${d}{_v%\'}"
-                            [ -z "${d}GEMINI_API_KEY" ] && GEMINI_API_KEY="${d}_v"
+                            [ -z "${d}_env_gkey" ] && [ -z "${d}GEMINI_API_KEY" ] && GEMINI_API_KEY="${d}_v"
+                            ;;
+                        GEMINI_API_KEYS)
+                            _v="${d}{_v#\"}"; _v="${d}{_v%\"}"; _v="${d}{_v#\'}"; _v="${d}{_v%\'}"
+                            [ -z "${d}_env_gkeys" ] && [ -z "${d}GEMINI_API_KEYS" ] && GEMINI_API_KEYS="${d}_v"
                             ;;
                         GEMINI_MODEL)
                             _v="${d}{_v#\"}"; _v="${d}{_v%\"}"; _v="${d}{_v#\'}"; _v="${d}{_v%\'}"
@@ -101,10 +96,6 @@ object TermuxCliAgentCommands {
                             _v="${d}{_v#\"}"; _v="${d}{_v%\"}"; _v="${d}{_v#\'}"; _v="${d}{_v%\'}"
                             [ -z "${d}GEMINI_API_BASE" ] && GEMINI_API_BASE="${d}_v"
                             ;;
-                        AGENT_PROVIDER)
-                            _v="${d}{_v#\"}"; _v="${d}{_v%\"}"; _v="${d}{_v#\'}"; _v="${d}{_v%\'}"
-                            [ -z "${d}AGENT_PROVIDER" ] && AGENT_PROVIDER="${d}_v"
-                            ;;
                         TBROWSER_AGENT_SESSION)
                             _v="${d}{_v#\"}"; _v="${d}{_v%\"}"; _v="${d}{_v#\'}"; _v="${d}{_v%\'}"
                             [ -z "${d}TBROWSER_AGENT_SESSION" ] && TBROWSER_AGENT_SESSION="${d}_v"
@@ -112,51 +103,63 @@ object TermuxCliAgentCommands {
                     esac
                 done < "${d}tb_agent_conf"
             fi
-            export GROQ_API_KEY GROQ_MODEL GROQ_API_BASE GEMINI_API_KEY GEMINI_MODEL GEMINI_API_BASE AGENT_PROVIDER TBROWSER_AGENT_SESSION
+            GEMINI_API_KEYS="${d}(_tb_merge_gemini_keys "${d}GEMINI_API_KEYS" "${d}GEMINI_API_KEY")"
+            if [ -z "${d}GEMINI_API_KEY" ] && [ -n "${d}GEMINI_API_KEYS" ]; then
+                GEMINI_API_KEY="${d}{GEMINI_API_KEYS%%,*}"
+            fi
+            export GEMINI_API_KEY GEMINI_API_KEYS GEMINI_MODEL GEMINI_API_BASE TBROWSER_AGENT_SESSION
+        }
+        _tb_merge_gemini_keys() {
+            local _raw="${d}1,${d}2"
+            local _out=""
+            local _tok _old_ifs="${d}IFS"
+            IFS=',; 	
+'
+            for _tok in ${d}_raw; do
+                _tok="${d}{_tok#\"}"; _tok="${d}{_tok%\"}"; _tok="${d}{_tok#\'}"; _tok="${d}{_tok%\'}"
+                [ -z "${d}_tok" ] && continue
+                case ",${d}_out," in
+                    *",${d}_tok,"*) ;;
+                    *) if [ -z "${d}_out" ]; then _out="${d}_tok"; else _out="${d}_out,${d}_tok"; fi ;;
+                esac
+            done
+            IFS="${d}_old_ifs"
+            printf '%s' "${d}_out"
+        }
+        _tb_count_gemini_keys() {
+            local _pool="${d}(_tb_merge_gemini_keys "${d}1" "")"
+            [ -z "${d}_pool" ] && { echo 0; return 0; }
+            local _c=0 _old_ifs="${d}IFS" _tok
+            IFS=','
+            for _tok in ${d}_pool; do
+                [ -n "${d}_tok" ] && _c=${d}((_c + 1))
+            done
+            IFS="${d}_old_ifs"
+            echo "${d}_c"
         }
         _tb_save_agent_conf() {
-            local new_key="${d}1"
-            local new_model="${d}2"
-            local new_base="${d}3"
-            local new_sess="${d}4"
-            local new_gkey="${d}{5:-${d}GEMINI_API_KEY}"
-            local new_gmodel="${d}{6:-${d}{GEMINI_MODEL:-gemini-4-hydrogen}}"
-            local new_gbase="${d}{7:-${d}{GEMINI_API_BASE:-https://generativelanguage.googleapis.com/v1beta/openai}}"
-            local new_prov="${d}{8:-${d}AGENT_PROVIDER}"
+            local new_gkeys="${d}(_tb_merge_gemini_keys "${d}1" "")"
+            local new_gmodel="${d}{2:-${d}{GEMINI_MODEL:-gemini-4-hydrogen}}"
+            local new_gbase="${d}{3:-${d}{GEMINI_API_BASE:-https://generativelanguage.googleapis.com/v1beta/openai}}"
+            local new_sess="${d}{4:-${d}{TBROWSER_AGENT_SESSION:-default}}"
+            local new_primary="${d}{new_gkeys%%,*}"
             mkdir -p "${d}tb_agent_dir"
             chmod 700 "${d}tb_agent_dir" 2>/dev/null || true
             umask 077
             {
-                printf 'GROQ_API_KEY="%s"\n' "${d}new_key"
-                printf 'GROQ_MODEL="%s"\n' "${d}{new_model:-openai/gpt-oss-120b}"
-                printf 'GROQ_API_BASE="%s"\n' "${d}{new_base:-https://api.groq.com/openai/v1}"
-                printf 'GEMINI_API_KEY="%s"\n' "${d}new_gkey"
-                printf 'GEMINI_MODEL="%s"\n' "${d}{new_gmodel:-gemini-4-hydrogen}"
-                printf 'GEMINI_API_BASE="%s"\n' "${d}{new_gbase:-https://generativelanguage.googleapis.com/v1beta/openai}"
-                printf 'AGENT_PROVIDER="%s"\n' "${d}new_prov"
-                printf 'TBROWSER_AGENT_SESSION="%s"\n' "${d}{new_sess:-default}"
+                printf 'GEMINI_API_KEY="%s"\n' "${d}new_primary"
+                printf 'GEMINI_API_KEYS="%s"\n' "${d}new_gkeys"
+                printf 'GEMINI_MODEL="%s"\n' "${d}new_gmodel"
+                printf 'GEMINI_API_BASE="%s"\n' "${d}new_gbase"
+                printf 'AGENT_PROVIDER="gemini"\n'
+                printf 'TBROWSER_AGENT_SESSION="%s"\n' "${d}new_sess"
             } > "${d}tb_agent_conf"
             chmod 600 "${d}tb_agent_conf" 2>/dev/null || true
-        }
-        _tb_resolve_provider() {
-            local req="${d}1"
-            local mdl="${d}2"
-            case "${d}req" in
-                gemini|google) echo "gemini"; return 0 ;;
-                groq) echo "groq"; return 0 ;;
-            esac
-            case "${d}mdl" in
-                gemini-*|models/gemini-*) echo "gemini"; return 0 ;;
-            esac
-            case "${d}AGENT_PROVIDER" in
-                gemini|google) echo "gemini"; return 0 ;;
-                groq) echo "groq"; return 0 ;;
-            esac
-            if [ -n "${d}GEMINI_API_KEY" ] && [ -z "${d}GROQ_API_KEY" ]; then
-                echo "gemini"
-            else
-                echo "groq"
-            fi
+            GEMINI_API_KEY="${d}new_primary"
+            GEMINI_API_KEYS="${d}new_gkeys"
+            GEMINI_MODEL="${d}new_gmodel"
+            GEMINI_API_BASE="${d}new_gbase"
+            TBROWSER_AGENT_SESSION="${d}new_sess"
         }
         _tb_mask_key() {
             local k="${d}1"
@@ -168,6 +171,52 @@ object TermuxCliAgentCommands {
                 echo "${d}{k:0:6}********"
             fi
         }
+        _tb_print_key_pool() {
+            local _pool="${d}(_tb_merge_gemini_keys "${d}GEMINI_API_KEYS" "${d}GEMINI_API_KEY")"
+            if [ -z "${d}_pool" ]; then
+                echo "  (no Gemini API keys set — add with: tbrowser agent key add <AIza...>)"
+                return 0
+            fi
+            local _cd_file="${d}_tb_agent_tmp/tbrowser_model_cooldown.json"
+            if command -v python3 >/dev/null 2>&1; then
+                python3 -c 'import hashlib, json, os, sys, time
+keys=[k.strip() for k in sys.argv[1].split(",") if k.strip()]
+cd_path=sys.argv[2]
+cd={}
+if os.path.isfile(cd_path):
+    try:
+        raw=json.load(open(cd_path,"r",encoding="utf-8"))
+        if isinstance(raw,dict): cd=raw
+    except Exception: pass
+now=time.time()
+for i,k in enumerate(keys,1):
+    mask=("****" if len(k)<=8 else k[:6]+"********")
+    fp=hashlib.sha256(k.encode("utf-8")).hexdigest()[:10]
+    auth_rem=int(cd.get(f"gemini:{fp}:__auth__",0)-now)
+    cools=[]
+    if auth_rem>0:
+        cools.append(f"auth cooldown {auth_rem}s")
+    for ck,cv in cd.items():
+        if ck.startswith(f"gemini:{fp}:") and not ck.endswith(":__auth__"):
+            rem=int(cv-now)
+            if rem>0:
+                mdl_nm=ck.split(":",2)[2]
+                cools.append(f"{mdl_nm} {rem}s")
+    tag="primary" if i==1 else "backup"
+    st=("⚠ " + ", ".join(cools)) if cools else "ready"
+    print(f"  #{i} [{tag}] {mask}  ({st})")
+print(f"Total: {len(keys)} Gemini API key(s) — auto-rotation ON")' "${d}_pool" "${d}_cd_file"
+            else
+                local _i=1 _old_ifs="${d}IFS" _tok
+                IFS=','
+                for _tok in ${d}_pool; do
+                    [ -z "${d}_tok" ] && continue
+                    echo "  #${d}_i $(_tb_mask_key "${d}_tok")"
+                    _i=${d}((_i + 1))
+                done
+                IFS="${d}_old_ifs"
+            fi
+        }
         _tb_agent_tmp="${d}(_tb_resolve_agent_tmp)"
         _tb_load_agent_conf
 
@@ -176,138 +225,187 @@ object TermuxCliAgentCommands {
             a_sub="${d}{1:-status}"
             shift 2>/dev/null || true
             case "${d}a_sub" in
-                key|apikey|token)
-                    target_p=""
-                    if [ "${d}1" = "--gemini" ] || [ "${d}1" = "gemini" ]; then
-                        target_p="gemini"; shift
-                    elif [ "${d}1" = "--groq" ] || [ "${d}1" = "groq" ]; then
-                        target_p="groq"; shift
-                    fi
-                    k_val="${d}1"
-                    if [ -z "${d}k_val" ]; then
-                        if [ -t 0 ]; then
-                            printf "Enter %s API key (input hidden): " "${d}{target_p:-Groq}"
-                            read -rs k_val
-                            echo ""
-                        else
-                            echo "Usage: tbrowser agent key <gsk_...>  |  tbrowser agent gemini-key <AIza...>"
-                            exit 1
-                        fi
-                    fi
-                    if [ "${d}target_p" = "gemini" ]; then
-                        _tb_save_agent_conf "${d}GROQ_API_KEY" "${d}GROQ_MODEL" "${d}GROQ_API_BASE" "${d}TBROWSER_AGENT_SESSION" "${d}k_val" "${d}GEMINI_MODEL" "${d}GEMINI_API_BASE" "gemini"
-                        echo "[✓] Saved Gemini API key securely -> ${d}tb_agent_conf (${d}(_tb_mask_key "${d}k_val"), chmod 600)"
-                        echo "    Default provider switched -> gemini (switch anytime: tbrowser agent provider groq)"
-                    else
-                        _tb_save_agent_conf "${d}k_val" "${d}{GROQ_MODEL:-openai/gpt-oss-120b}" "${d}{GROQ_API_BASE:-https://api.groq.com/openai/v1}" "${d}{TBROWSER_AGENT_SESSION:-default}" "${d}GEMINI_API_KEY" "${d}GEMINI_MODEL" "${d}GEMINI_API_BASE" "${d}{AGENT_PROVIDER:-groq}"
-                        echo "[✓] Saved Groq API key securely -> ${d}tb_agent_conf (${d}(_tb_mask_key "${d}k_val"), chmod 600)"
-                    fi
+                keys|list-keys)
+                    echo "=== Configured Gemini API Keys (Auto-Rotation Pool) ==="
+                    _tb_print_key_pool
                     exit 0
                     ;;
-                gemini-key|geminikey|gkey)
-                    k_val="${d}1"
-                    if [ -z "${d}k_val" ]; then
-                        if [ -t 0 ]; then
-                            printf "Enter Gemini API key (input hidden): "
-                            read -rs k_val
-                            echo ""
-                        else
-                            echo "Usage: tbrowser agent gemini-key <AIza...>  (get free key at https://aistudio.google.com/apikey)"
-                            exit 1
-                        fi
+                key|apikey|token|gemini-key|geminikey|gkey)
+                    if [ "${d}1" = "--gemini" ] || [ "${d}1" = "gemini" ]; then
+                        shift
+                    elif [ "${d}1" = "--groq" ] || [ "${d}1" = "groq" ]; then
+                        echo "[!] Groq API has been removed. Only Gemini API keys are supported (with multi-key rotation)."
+                        exit 1
                     fi
-                    _tb_save_agent_conf "${d}GROQ_API_KEY" "${d}GROQ_MODEL" "${d}GROQ_API_BASE" "${d}TBROWSER_AGENT_SESSION" "${d}k_val" "${d}{GEMINI_MODEL:-gemini-4-hydrogen}" "${d}{GEMINI_API_BASE:-https://generativelanguage.googleapis.com/v1beta/openai}" "gemini"
-                    echo "[✓] Saved Gemini API key securely -> ${d}tb_agent_conf (${d}(_tb_mask_key "${d}k_val"), chmod 600)"
-                    echo "    Default provider -> gemini | model: ${d}{GEMINI_MODEL:-gemini-4-hydrogen}"
+                    k_act="${d}{1:-}"
+                    case "${d}k_act" in
+                        list|ls|show)
+                            echo "=== Configured Gemini API Keys (Auto-Rotation Pool) ==="
+                            _tb_print_key_pool
+                            exit 0
+                            ;;
+                        add|append|push)
+                            shift
+                            k_val="${d}1"
+                            if [ -z "${d}k_val" ]; then
+                                if [ -t 0 ]; then
+                                    printf "Enter Gemini API key(s) to add (comma-separated, hidden): "
+                                    read -rs k_val
+                                    echo ""
+                                else
+                                    echo "Usage: tbrowser agent key add <AIza...>[,<AIza2...>]"
+                                    exit 1
+                                fi
+                            fi
+                            merged="${d}(_tb_merge_gemini_keys "${d}GEMINI_API_KEYS" "${d}k_val")"
+                            _tb_save_agent_conf "${d}merged" "${d}{GEMINI_MODEL:-gemini-4-hydrogen}" "${d}{GEMINI_API_BASE:-https://generativelanguage.googleapis.com/v1beta/openai}" "${d}{TBROWSER_AGENT_SESSION:-default}"
+                            k_cnt="${d}(_tb_count_gemini_keys "${d}merged")"
+                            echo "[✓] Added Gemini key(s) securely -> ${d}tb_agent_conf (chmod 600, total: ${d}k_cnt key(s))"
+                            _tb_print_key_pool
+                            exit 0
+                            ;;
+                        remove|rm|del|delete)
+                            shift
+                            target="${d}1"
+                            if [ -z "${d}target" ]; then
+                                echo "Usage: tbrowser agent key remove <index|key-prefix>"
+                                exit 1
+                            fi
+                            cur_pool="${d}(_tb_merge_gemini_keys "${d}GEMINI_API_KEYS" "${d}GEMINI_API_KEY")"
+                            if [ -z "${d}cur_pool" ]; then
+                                echo "[!] No Gemini API keys configured."
+                                exit 1
+                            fi
+                            new_pool="${d}(python3 -c 'import sys
+pool=[k for k in sys.argv[1].split(",") if k]
+tgt=sys.argv[2].strip()
+kept=[]
+removed=0
+if tgt.isdigit():
+    idx=int(tgt)
+    for i,k in enumerate(pool,1):
+        if i==idx: removed+=1
+        else: kept.append(k)
+else:
+    for k in pool:
+        if k==tgt or k.startswith(tgt): removed+=1
+        else: kept.append(k)
+if removed==0: sys.exit(2)
+print(",".join(kept))' "${d}cur_pool" "${d}target" 2>/dev/null)"
+                            rc_rm=${d}?
+                            if [ "${d}rc_rm" -ne 0 ]; then
+                                echo "[!] No matching key found for '${d}target'."
+                                exit 1
+                            fi
+                            _tb_save_agent_conf "${d}new_pool" "${d}{GEMINI_MODEL:-gemini-4-hydrogen}" "${d}{GEMINI_API_BASE:-https://generativelanguage.googleapis.com/v1beta/openai}" "${d}{TBROWSER_AGENT_SESSION:-default}"
+                            k_cnt="${d}(_tb_count_gemini_keys "${d}new_pool")"
+                            echo "[✓] Removed key '${d}target' -> remaining: ${d}k_cnt key(s)"
+                            _tb_print_key_pool
+                            exit 0
+                            ;;
+                        clear|reset)
+                            _tb_save_agent_conf "" "${d}{GEMINI_MODEL:-gemini-4-hydrogen}" "${d}{GEMINI_API_BASE:-https://generativelanguage.googleapis.com/v1beta/openai}" "${d}{TBROWSER_AGENT_SESSION:-default}"
+                            echo "[✓] Cleared all saved Gemini API keys from ${d}tb_agent_conf"
+                            exit 0
+                            ;;
+                        "")
+                            if [ -t 0 ]; then
+                                printf "Enter Gemini API key(s) (comma-separated, hidden): "
+                                read -rs k_val
+                                echo ""
+                            else
+                                echo "Usage: tbrowser agent key <AIza...>[,<AIza2...>]  |  add | list | remove <#> | clear"
+                                echo "       (get free keys at https://aistudio.google.com/apikey)"
+                                exit 1
+                            fi
+                            ;;
+                        *)
+                            k_val="${d}*"
+                            ;;
+                    esac
+                    new_pool="${d}(_tb_merge_gemini_keys "${d}k_val" "")"
+                    _tb_save_agent_conf "${d}new_pool" "${d}{GEMINI_MODEL:-gemini-4-hydrogen}" "${d}{GEMINI_API_BASE:-https://generativelanguage.googleapis.com/v1beta/openai}" "${d}{TBROWSER_AGENT_SESSION:-default}"
+                    k_cnt="${d}(_tb_count_gemini_keys "${d}new_pool")"
+                    echo "[✓] Saved ${d}k_cnt Gemini API key(s) securely -> ${d}tb_agent_conf (chmod 600)"
+                    _tb_print_key_pool
                     exit 0
                     ;;
                 provider|use)
                     p_val="${d}(printf '%s' "${d}1" | tr '[:upper:]' '[:lower:]')"
-                    if [ -z "${d}p_val" ]; then
-                        echo "Active provider: ${d}(_tb_resolve_provider "" "")"
-                        echo "Usage: tbrowser agent provider <gemini|groq>"
+                    if [ -z "${d}p_val" ] || [ "${d}p_val" = "gemini" ] || [ "${d}p_val" = "google" ]; then
+                        echo "Active provider: gemini (Gemini-only mode with multi-key rotation)"
                         exit 0
                     fi
-                    case "${d}p_val" in
-                        gemini|google) p_val="gemini" ;;
-                        groq) p_val="groq" ;;
-                        *) echo "Unknown provider '${d}p_val'. Use: gemini | groq"; exit 1 ;;
-                    esac
-                    _tb_save_agent_conf "${d}GROQ_API_KEY" "${d}GROQ_MODEL" "${d}GROQ_API_BASE" "${d}TBROWSER_AGENT_SESSION" "${d}GEMINI_API_KEY" "${d}GEMINI_MODEL" "${d}GEMINI_API_BASE" "${d}p_val"
-                    echo "[✓] Switched default AI provider -> ${d}p_val"
-                    exit 0
+                    echo "[!] Groq API has been removed — only 'gemini' is supported (with multi-key rotation)."
+                    exit 1
                     ;;
                 models|list-models)
-                    p_sel="${d}(_tb_resolve_provider "${d}1" "")"
-                    if [ "${d}p_sel" = "gemini" ]; then
-                        m_key="${d}GEMINI_API_KEY"
-                        m_base="${d}{GEMINI_API_BASE:-https://generativelanguage.googleapis.com/v1beta/openai}"
-                        m_label="Gemini"
-                    else
-                        m_key="${d}GROQ_API_KEY"
-                        m_base="${d}{GROQ_API_BASE:-https://api.groq.com/openai/v1}"
-                        m_label="Groq"
-                    fi
-                    if [ -z "${d}m_key" ]; then
-                        echo "[!] ${d}m_label API key not set. Run: tbrowser agent $( [ "${d}p_sel" = "gemini" ] && echo "gemini-key <AIza...>" || echo "key <gsk_...>" )"
+                    m_pool="${d}(_tb_merge_gemini_keys "${d}GEMINI_API_KEYS" "${d}GEMINI_API_KEY")"
+                    m_base="${d}{GEMINI_API_BASE:-https://generativelanguage.googleapis.com/v1beta/openai}"
+                    if [ -z "${d}m_pool" ]; then
+                        echo "[!] Gemini API key not set. Run: tbrowser agent key <AIza...>"
                         exit 1
                     fi
-                    echo "=== Live ${d}m_label Models Available to Your Key ==="
-                    "${d}REAL_CURL" -sS -H "Authorization: Bearer ${d}m_key" "${d}m_base/models" | python3 -c 'import json,sys
-d=json.load(sys.stdin)
-if "error" in d:
-    err=d["error"]
-    print("Error:", err.get("message", err) if isinstance(err, dict) else err)
-    sys.exit(1)
-ids=sorted(set(m.get("id","").replace("models/","",1) for m in d.get("data",[]) if m.get("id")))
-skip=("whisper","tts","playai","guard","safeguard","embed","rerank","orpheus","imagen","veo","aqa","audio","robotics","computer-use")
-chat=[i for i in ids if not any(s in i.lower() for s in skip)]
-print("Chat / Tool-capable models:")
-for i in chat:
-    print("  •", i)
-print(f"\nTotal models: {len(ids)} ({len(chat)} chat-capable)")
-print("Set one with: tbrowser agent model <model_id>")'
+                    echo "=== Live Gemini Models Available to Your Key Pool ==="
+                    python3 -c 'import json, sys, urllib.request, urllib.error
+keys=[k.strip() for k in sys.argv[1].split(",") if k.strip()]
+base=sys.argv[2].rstrip("/")
+last_err=""
+for i,k in enumerate(keys,1):
+    try:
+        req=urllib.request.Request(f"{base}/models", headers={"Authorization":f"Bearer {k}"})
+        with urllib.request.urlopen(req, timeout=20) as r:
+            d=json.loads(r.read().decode("utf-8","replace"))
+        if "error" in d:
+            err=d["error"]
+            last_err=str(err.get("message",err) if isinstance(err,dict) else err)
+            continue
+        ids=sorted(set(m.get("id","").replace("models/","",1) for m in d.get("data",[]) if m.get("id")))
+        skip=("whisper","tts","playai","guard","safeguard","embed","rerank","orpheus","imagen","veo","aqa","audio","robotics","computer-use")
+        chat=[x for x in ids if not any(s in x.lower() for s in skip)]
+        print(f"Key #{i} OK — Chat / Tool-capable Gemini models:")
+        for x in chat:
+            print("  •", x)
+        print(f"\nTotal models: {len(ids)} ({len(chat)} chat-capable)")
+        print("Set one with: tbrowser agent model <model_id>")
+        sys.exit(0)
+    except Exception as e:
+        last_err=str(e)
+print("Error:", last_err or "Failed to fetch Gemini models")
+sys.exit(1)' "${d}m_pool" "${d}m_base"
                     exit ${d}?
                     ;;
                 model)
                     m_val="${d}1"
                     if [ -z "${d}m_val" ]; then
-                        echo "Active provider : ${d}(_tb_resolve_provider "" "")"
-                        echo "Groq model      : ${d}{GROQ_MODEL:-openai/gpt-oss-120b}"
+                        echo "Active provider : gemini (Gemini-only)"
                         echo "Gemini model    : ${d}{GEMINI_MODEL:-gemini-4-hydrogen}"
-                        echo "Usage: tbrowser agent model <model_id>   (or: tbrowser agent models [gemini|groq])"
+                        echo "Usage: tbrowser agent model <model_id>   (or: tbrowser agent models)"
                         exit 0
                     fi
-                    case "${d}m_val" in
-                        gemini-*|models/gemini-*)
-                            m_clean="${d}{m_val#models/}"
-                            _tb_save_agent_conf "${d}GROQ_API_KEY" "${d}GROQ_MODEL" "${d}GROQ_API_BASE" "${d}TBROWSER_AGENT_SESSION" "${d}GEMINI_API_KEY" "${d}m_clean" "${d}GEMINI_API_BASE" "${d}AGENT_PROVIDER"
-                            echo "[✓] Updated default Gemini model -> ${d}m_clean"
-                            ;;
-                        *)
-                            _tb_save_agent_conf "${d}GROQ_API_KEY" "${d}m_val" "${d}{GROQ_API_BASE:-https://api.groq.com/openai/v1}" "${d}{TBROWSER_AGENT_SESSION:-default}" "${d}GEMINI_API_KEY" "${d}GEMINI_MODEL" "${d}GEMINI_API_BASE" "${d}AGENT_PROVIDER"
-                            echo "[✓] Updated default Groq model -> ${d}m_val"
-                            ;;
-                    esac
+                    m_clean="${d}{m_val#models/}"
+                    _tb_save_agent_conf "${d}GEMINI_API_KEYS" "${d}m_clean" "${d}{GEMINI_API_BASE:-https://generativelanguage.googleapis.com/v1beta/openai}" "${d}{TBROWSER_AGENT_SESSION:-default}"
+                    echo "[✓] Updated default Gemini model -> ${d}m_clean"
                     exit 0
                     ;;
                 config|setup)
                     k_val="${d}1"
-                    m_val="${d}{2:-${d}{GROQ_MODEL:-openai/gpt-oss-120b}}"
+                    m_val="${d}{2:-${d}{GEMINI_MODEL:-gemini-4-hydrogen}}"
                     if [ -z "${d}k_val" ] && [ -t 0 ]; then
-                        printf "Groq API key (leave blank to keep current): "
+                        printf "Gemini API key(s) comma-separated (leave blank to keep current): "
                         read -rs k_in
                         echo ""
-                        k_val="${d}{k_in:-${d}GROQ_API_KEY}"
-                        printf "Groq model [%s]: " "${d}m_val"
+                        k_val="${d}{k_in:-${d}GEMINI_API_KEYS}"
+                        printf "Gemini model [%s]: " "${d}m_val"
                         read -r m_in
                         [ -n "${d}m_in" ] && m_val="${d}m_in"
                     elif [ -z "${d}k_val" ]; then
-                        k_val="${d}GROQ_API_KEY"
+                        k_val="${d}GEMINI_API_KEYS"
                     fi
-                    _tb_save_agent_conf "${d}k_val" "${d}m_val" "${d}{GROQ_API_BASE:-https://api.groq.com/openai/v1}" "${d}{TBROWSER_AGENT_SESSION:-default}"
-                    echo "[✓] Saved Groq Agent config -> ${d}tb_agent_conf"
-                    echo "    Key   : ${d}(_tb_mask_key "${d}k_val")"
+                    _tb_save_agent_conf "${d}k_val" "${d}m_val" "${d}{GEMINI_API_BASE:-https://generativelanguage.googleapis.com/v1beta/openai}" "${d}{TBROWSER_AGENT_SESSION:-default}"
+                    k_cnt="${d}(_tb_count_gemini_keys "${d}GEMINI_API_KEYS")"
+                    echo "[✓] Saved Gemini Agent config -> ${d}tb_agent_conf (${d}k_cnt key(s))"
+                    _tb_print_key_pool
                     echo "    Model : ${d}m_val"
                     echo "    Tmp   : ${d}_tb_agent_tmp"
                     exit 0
@@ -329,13 +427,15 @@ except Exception:
     print(0, "no")' "${d}h_file")
 TBSTAT
                     fi
+                    k_cnt="${d}(_tb_count_gemini_keys "${d}GEMINI_API_KEYS")"
                     echo "============================================================"
-                    echo "  🤖 tbrowser AI Agent Status (v${d}CLI_VERSION)"
+                    echo "  🤖 tbrowser Gemini AI Agent Status (v${d}CLI_VERSION)"
                     echo "============================================================"
                     echo "  Config File     : ${d}tb_agent_conf"
-                    echo "  Active Provider : ${d}(_tb_resolve_provider "" "")"
-                    echo "  Groq API Key    : ${d}(_tb_mask_key "${d}GROQ_API_KEY") | model: ${d}{GROQ_MODEL:-openai/gpt-oss-120b}"
-                    echo "  Gemini API Key  : ${d}(_tb_mask_key "${d}GEMINI_API_KEY") | model: ${d}{GEMINI_MODEL:-gemini-4-hydrogen}"
+                    echo "  Active Provider : gemini (Gemini-only | multi-key rotation)"
+                    echo "  Gemini Model    : ${d}{GEMINI_MODEL:-gemini-4-hydrogen}"
+                    echo "  Gemini Keys     : ${d}k_cnt configured"
+                    _tb_print_key_pool
                     echo "  Active Session  : ${d}s_safe"
                     echo "  Tmp Storage     : ${d}_tb_agent_tmp"
                     echo "  History JSON    : ${d}h_file (${d}m_cnt msgs, compacted: ${d}has_sum)"
@@ -509,7 +609,8 @@ TBUNDO
                     exit 0
                     ;;
                 doctor|check)
-                    echo "=== tbrowser AI Agent Doctor v8.5.0 (Groq + Gemini + Root OpenCode) ==="
+                    k_cnt="${d}(_tb_count_gemini_keys "${d}GEMINI_API_KEYS")"
+                    echo "=== tbrowser AI Agent Doctor v8.5.0 (Gemini-Only Multi-Key + Root OpenCode) ==="
                     echo "  Python3     : ${d}(command -v python3 2>/dev/null || echo 'MISSING (run pkg install python / apt install python3)')"
                     echo "  bash        : ${d}(command -v bash 2>/dev/null || echo 'missing (will fallback to /bin/sh)')"
                     echo "  su (root)   : ${d}(command -v su 2>/dev/null || echo 'not found (non-rooted or su not in PATH)')"
@@ -517,19 +618,20 @@ TBUNDO
                     echo "  curl        : ${d}REAL_CURL"
                     echo "  Tmp Dir     : ${d}_tb_agent_tmp (writable: ${d}([ -w "${d}_tb_agent_tmp" ] && echo yes || echo NO))"
                     echo "  Config File : ${d}tb_agent_conf (exists: ${d}([ -f "${d}tb_agent_conf" ] && echo yes || echo no))"
-                    echo "  Provider    : ${d}(_tb_resolve_provider "" "")"
-                    echo "  Groq Key    : ${d}(_tb_mask_key "${d}GROQ_API_KEY") | model: ${d}{GROQ_MODEL:-openai/gpt-oss-120b}"
-                    echo "  Gemini Key  : ${d}(_tb_mask_key "${d}GEMINI_API_KEY") | model: ${d}{GEMINI_MODEL:-gemini-4-hydrogen}"
+                    echo "  Provider    : gemini (Gemini-only)"
+                    echo "  Gemini Model: ${d}{GEMINI_MODEL:-gemini-4-hydrogen}"
+                    echo "  Key Pool    : ${d}k_cnt Gemini API key(s)"
+                    _tb_print_key_pool
                     case "${d}{GEMINI_MODEL:-gemini-4-hydrogen}" in
                         *lite*|*LITE*) echo "  Model Tip   : ⚠ Gemini lite model set — upgrade with: tbrowser agent model gemini-4-hydrogen" ;;
                     esac
                     r_cnt=${d}(find "${d}_tb_agent_tmp" -maxdepth 1 -name "tbrowser_inspect_*.md" -type f 2>/dev/null | wc -l | tr -d ' ')
                     echo "  Think Loop  : ✅ ON by default (--no-think to quiet) | auto-syntax verify: ON"
                     echo "  Reports     : ${d}r_cnt saved (-i inspection reports; view: tbrowser agent reports)"
-                    if [ -n "${d}GROQ_API_KEY" ] && [ -n "${d}GEMINI_API_KEY" ]; then
-                        echo "  Failover    : ✅ Dual-provider auto-failover ACTIVE (Groq <-> Gemini)"
+                    if [ "${d}k_cnt" -ge 2 ]; then
+                        echo "  Failover    : ✅ Multi-key Gemini auto-rotation ACTIVE (${d}k_cnt keys + model fallback)"
                     else
-                        echo "  Failover    : [i] Single provider configured (add both keys for auto-failover)"
+                        echo "  Failover    : [i] Single key set (add backup keys: tbrowser agent key add <AIza...>)"
                     fi
                     if "${d}REAL_CURL" -s --connect-timeout 2 "${d}BASE/status" >/dev/null 2>&1; then
                         echo "  tbrowser    : ✅ Reachable (${d}BASE) [not used in -r mode!]"
@@ -540,9 +642,9 @@ TBUNDO
                     ;;
                 help|-h|--help)
                     echo "Usage:"
-                    echo "  tbrowser -a \"<prompt>\" [--attach <file>] [--provider gemini|groq|--gemini|--groq] [--session <name>] [--model <id>] [--think|--no-think] [--steps <n>] [--yes] [--yes-all] [--no-exec] [--new]"
+                    echo "  tbrowser -a \"<prompt>\" [--attach <file>] [--session <name>] [--model <id>] [--think|--no-think] [--steps <n>] [--yes] [--yes-all] [--no-exec] [--new]"
                     echo "  tbrowser -r -a \"<prompt>\" [--attach <file>] [-i] [--think|--no-think] --yes-all  (standalone OpenCode root agent, 0% tbrowser!)"
-                    echo "  tbrowser agent <key|gemini-key|provider|config|model|models|status|history|root-history|reports|undo|sessions|clear|doctor>"
+                    echo "  tbrowser agent <key|keys|key add|key list|key remove|key clear|config|model|models|status|history|root-history|reports|undo|sessions|clear|doctor>"
                     exit 0
                     ;;
                 *)
@@ -554,7 +656,6 @@ TBUNDO
 
         # Parse agent run flags anywhere
         tb_ag_session="${d}{TBROWSER_AGENT_SESSION:-default}"
-        tb_ag_provider_req=""
         tb_ag_model_override=""
         tb_ag_steps="0"
         tb_ag_yes="0"
@@ -567,10 +668,27 @@ TBUNDO
         tb_ag_prompt_parts=()
         while [ ${d}# -gt 0 ]; do
             case "${d}1" in
-                --provider|-p) tb_ag_provider_req="${d}2"; shift 2 2>/dev/null || shift ;;
-                --provider=*) tb_ag_provider_req="${d}{1#*=}"; shift ;;
-                --gemini) tb_ag_provider_req="gemini"; shift ;;
-                --groq) tb_ag_provider_req="groq"; shift ;;
+                --provider|-p)
+                    _pv="${d}(printf '%s' "${d}2" | tr '[:upper:]' '[:lower:]')"
+                    if [ "${d}_pv" = "groq" ]; then
+                        echo "[!] Groq API has been removed. Only Gemini API keys are supported (multi-key rotation enabled)."
+                        exit 1
+                    fi
+                    shift 2 2>/dev/null || shift
+                    ;;
+                --provider=*)
+                    _pv="${d}(printf '%s' "${d}{1#*=}" | tr '[:upper:]' '[:lower:]')"
+                    if [ "${d}_pv" = "groq" ]; then
+                        echo "[!] Groq API has been removed. Only Gemini API keys are supported (multi-key rotation enabled)."
+                        exit 1
+                    fi
+                    shift
+                    ;;
+                --gemini) shift ;;
+                --groq)
+                    echo "[!] Groq API has been removed. Only Gemini API keys are supported (add keys via: tbrowser agent key add <AIza...>)."
+                    exit 1
+                    ;;
                 --session|-s) tb_ag_session="${d}2"; shift 2 2>/dev/null || shift ;;
                 --session=*) tb_ag_session="${d}{1#*=}"; shift ;;
                 --model|-m) tb_ag_model_override="${d}2"; shift 2 2>/dev/null || shift ;;
@@ -604,28 +722,15 @@ TBUNDO
                 *) tb_ag_prompt_parts+=("${d}1"); shift ;;
             esac
         done
-        tb_ag_provider="${d}(_tb_resolve_provider "${d}tb_ag_provider_req" "${d}tb_ag_model_override")"
-        if [ "${d}tb_ag_provider" = "gemini" ]; then
-            tb_ag_key="${d}GEMINI_API_KEY"
-            tb_ag_base="${d}{GEMINI_API_BASE:-https://generativelanguage.googleapis.com/v1beta/openai}"
-            tb_ag_model="${d}{tb_ag_model_override:-${d}{GEMINI_MODEL:-gemini-4-hydrogen}}"
-            tb_ag_alt_prov="groq"
-            tb_ag_alt_key="${d}GROQ_API_KEY"
-            tb_ag_alt_base="${d}{GROQ_API_BASE:-https://api.groq.com/openai/v1}"
-            tb_ag_alt_model="${d}{GROQ_MODEL:-openai/gpt-oss-120b}"
-        else
-            tb_ag_key="${d}GROQ_API_KEY"
-            tb_ag_base="${d}{GROQ_API_BASE:-https://api.groq.com/openai/v1}"
-            tb_ag_model="${d}{tb_ag_model_override:-${d}{GROQ_MODEL:-openai/gpt-oss-120b}}"
-            tb_ag_alt_prov="gemini"
-            tb_ag_alt_key="${d}GEMINI_API_KEY"
-            tb_ag_alt_base="${d}{GEMINI_API_BASE:-https://generativelanguage.googleapis.com/v1beta/openai}"
-            tb_ag_alt_model="${d}{GEMINI_MODEL:-gemini-4-hydrogen}"
-        fi
+        tb_ag_provider="gemini"
+        tb_ag_keys="${d}(_tb_merge_gemini_keys "${d}GEMINI_API_KEYS" "${d}GEMINI_API_KEY")"
+        tb_ag_key="${d}{tb_ag_keys%%,*}"
+        tb_ag_base="${d}{GEMINI_API_BASE:-https://generativelanguage.googleapis.com/v1beta/openai}"
+        tb_ag_model="${d}{tb_ag_model_override:-${d}{GEMINI_MODEL:-gemini-4-hydrogen}}"
         tb_ag_prompt="${d}{tb_ag_prompt_parts[*]}"
         if [ -z "${d}tb_ag_prompt" ] && [ -z "${d}tb_ag_attach_str" ]; then
-            echo "Usage: tbrowser -a \"<command prompt>\" [--attach <file>] [--provider gemini|groq|--gemini|--groq] [--session <name>] [--model <id>] [--steps <n>] [--yes] [--yes-all] [--no-exec] [--new]"
-            echo "Setup: tbrowser agent key <gsk_...>  |  tbrowser agent gemini-key <AIza...>"
+            echo "Usage: tbrowser -a \"<command prompt>\" [--attach <file>] [--session <name>] [--model <id>] [--steps <n>] [--yes] [--yes-all] [--no-exec] [--new]"
+            echo "Setup: tbrowser agent key <AIza...>[,<AIza2...>]  |  tbrowser agent key add <AIza...>"
             exit 1
         fi
         ensure_server
@@ -638,35 +743,30 @@ TBUNDO
             p_esc=${d}(json_esc "${d}tb_ag_prompt")
             s_esc=${d}(json_esc "${d}tb_ag_session")
             m_esc=${d}(json_esc "${d}tb_ag_model")
-            hdr_keys=(-H "X-Agent-Provider: ${d}tb_ag_provider")
-            [ -n "${d}GROQ_API_KEY" ] && hdr_keys+=(-H "X-Groq-Api-Key: ${d}GROQ_API_KEY")
-            [ -n "${d}GEMINI_API_KEY" ] && hdr_keys+=(-H "X-Gemini-Api-Key: ${d}GEMINI_API_KEY")
+            hdr_keys=(-H "X-Agent-Provider: gemini")
+            [ -n "${d}tb_ag_keys" ] && hdr_keys+=(-H "X-Gemini-Api-Keys: ${d}tb_ag_keys")
             "${d}REAL_CURL" -s -X POST "${d}BASE/agent/chat" \
                 -H "Content-Type: application/json" "${d}{hdr_keys[@]}" \
-                -d "{\"prompt\":\"${d}p_esc\",\"session\":\"${d}s_esc\",\"model\":\"${d}m_esc\",\"provider\":\"${d}tb_ag_provider\"}"
+                -d "{\"prompt\":\"${d}p_esc\",\"session\":\"${d}s_esc\",\"model\":\"${d}m_esc\",\"provider\":\"gemini\"}"
             echo ""
             exit 0
         fi
-        if [ -z "${d}tb_ag_key" ]; then
-            echo "[!] ${d}tb_ag_provider API key not set. Checking app server /agent/chat fallback..."
+        if [ -z "${d}tb_ag_keys" ]; then
+            echo "[!] Gemini API key not set. Checking app server /agent/chat fallback..."
             p_esc=${d}(json_esc "${d}tb_ag_prompt")
             s_esc=${d}(json_esc "${d}tb_ag_session")
             m_esc=${d}(json_esc "${d}tb_ag_model")
             srv_resp=${d}("${d}REAL_CURL" -s -X POST "${d}BASE/agent/chat" \
-                -H "Content-Type: application/json" -H "X-Agent-Provider: ${d}tb_ag_provider" \
-                -d "{\"prompt\":\"${d}p_esc\",\"session\":\"${d}s_esc\",\"model\":\"${d}m_esc\",\"provider\":\"${d}tb_ag_provider\"}")
+                -H "Content-Type: application/json" -H "X-Agent-Provider: gemini" \
+                -d "{\"prompt\":\"${d}p_esc\",\"session\":\"${d}s_esc\",\"model\":\"${d}m_esc\",\"provider\":\"gemini\"}")
             if printf '%s' "${d}srv_resp" | grep -q '"status"[[:space:]]*:[[:space:]]*"ok"'; then
                 printf '%s\n' "${d}srv_resp"
                 exit 0
             fi
-            echo "[!] No ${d}tb_ag_provider API key configured in shell or app."
-            if [ "${d}tb_ag_provider" = "gemini" ]; then
-                echo "    Save it once with: tbrowser agent gemini-key <AIza...>"
-                echo "    (Get a free key from https://aistudio.google.com/apikey)"
-            else
-                echo "    Save it once with: tbrowser agent key <gsk_...>"
-                echo "    (Get a free key from https://console.groq.com/keys)"
-            fi
+            echo "[!] No Gemini API key configured in shell or app."
+            echo "    Save key(s) once with: tbrowser agent key <AIza...>[,<AIza2...>]"
+            echo "    Add extra keys with  : tbrowser agent key add <AIza...>"
+            echo "    (Get free keys from https://aistudio.google.com/apikey)"
             exit 1
         fi
         TB_SELF_BIN="${d}0" \
@@ -674,14 +774,12 @@ TBUNDO
         TB_AG_ATTACH="${d}tb_ag_attach_str" \
         TB_AG_CWD="${d}PWD" \
         TB_AG_SESSION="${d}tb_ag_session" \
-        TB_AG_PROVIDER="${d}tb_ag_provider" \
+        TB_AG_PROVIDER="gemini" \
         TB_AG_API_KEY="${d}tb_ag_key" \
+        TB_AG_API_KEYS="${d}tb_ag_keys" \
         TB_AG_MODEL="${d}tb_ag_model" \
+        TB_AG_MODEL_EXPLICIT="${d}([ -n "${d}tb_ag_model_override" ] && echo 1 || echo 0)" \
         TB_AG_BASE="${d}tb_ag_base" \
-        TB_AG_ALT_PROVIDER="${d}tb_ag_alt_prov" \
-        TB_AG_ALT_API_KEY="${d}tb_ag_alt_key" \
-        TB_AG_ALT_MODEL="${d}tb_ag_alt_model" \
-        TB_AG_ALT_BASE="${d}tb_ag_alt_base" \
         TB_AG_TMP="${d}_tb_agent_tmp" \
         TB_AG_STEPS="${d}tb_ag_steps" \
         TB_AG_YES="${d}tb_ag_yes" \
@@ -692,7 +790,7 @@ TBUNDO
         TB_AG_PORT="${d}PORT" \
         TB_AG_HOST="${d}HOST" \
         python3 - <<'TBAGENTPY'
-import contextlib, datetime, gzip, http.client, json, os, random, re, shlex, socket, ssl, subprocess, sys, threading, time, urllib.error, urllib.request
+import contextlib, datetime, gzip, hashlib, http.client, json, os, random, re, shlex, socket, ssl, subprocess, sys, threading, time, urllib.error, urllib.request
 
 AGENT_META_SUBS = {"-a", "--agent", "agent", "ask", "-r", "--root-agent", "-ra", "-ri", "-ria", "-rai"}
 
@@ -906,14 +1004,6 @@ def append_log(log_path, role, text):
     except OSError:
         pass
 
-MODEL_FALLBACK_PRIORITY = [
-    "openai/gpt-oss-120b",
-    "openai/gpt-oss-20b",
-    "qwen/qwen3.8-27b",
-    "llama-3.3-70b-versatile",
-    "llama-3.1-8b-instant",
-    "meta-llama/llama-4-scout-17b-16e-instruct",
-]
 GEMINI_FALLBACK_PRIORITY = [
     "gemini-4-hydrogen",
     "gemini-2.5-flash",
@@ -1031,15 +1121,14 @@ def fetch_available_models(api_base, api_key):
                 time.sleep(0.8)
     return []
 
-def pick_fallback_model(models, failed_model, provider="groq"):
+def pick_fallback_model(models, failed_model, provider="gemini"):
     chat = [
         m for m in models
         if m != failed_model and not any(h in m.lower() for h in NON_CHAT_HINTS)
     ]
     if not chat:
         return None
-    prio = GEMINI_FALLBACK_PRIORITY if provider == "gemini" else MODEL_FALLBACK_PRIORITY
-    for pref in prio:
+    for pref in GEMINI_FALLBACK_PRIORITY:
         if pref != failed_model and pref in chat:
             return pref
     return chat[0]
@@ -1077,8 +1166,8 @@ def sanitize_messages_for_llm(messages):
         out.append({"role": "user", "content": "Continue and respond directly or call the appropriate tool."})
     return out
 
-def call_llm(api_base, api_key, model, messages, provider="groq", tool_choice="auto"):
-    label = "Gemini" if provider == "gemini" else "Groq"
+def call_llm(api_base, api_key, model, messages, provider="gemini", tool_choice="auto", allow_fast_429_retry=True):
+    label = "Gemini"
     url = api_base.rstrip("/") + "/chat/completions"
     safe_messages = sanitize_messages_for_llm(messages)
     payload = {
@@ -1125,15 +1214,20 @@ def call_llm(api_base, api_key, model, messages, provider="groq", tool_choice="a
             except Exception:
                 pass
             if e.code == 400 and tool_choice != "auto" and ("tool_choice" in err_body.lower() or "required" in err_body.lower()):
-                return call_llm(api_base, api_key, model, safe_messages, provider=provider, tool_choice="auto")
+                return call_llm(api_base, api_key, model, safe_messages, provider=provider, tool_choice="auto", allow_fast_429_retry=allow_fast_429_retry)
             if e.code == 400 and "model turn" in err_body.lower() and attempt == 0:
                 fixed = list(safe_messages) + [{"role": "user", "content": "Respond clearly to the user request now."}]
-                return call_llm(api_base, api_key, model, fixed, provider=provider, tool_choice="auto")
-            if e.code == 429 and attempt < 4:
-                wait_s = _jitter(parse_retry_wait(err_body, e.headers))
-                print(f"  [i] {label} 429 rate limit — waiting {wait_s:.1f}s & retrying ({attempt + 1}/4)...", flush=True)
-                time.sleep(wait_s)
-                continue
+                return call_llm(api_base, api_key, model, fixed, provider=provider, tool_choice="auto", allow_fast_429_retry=allow_fast_429_retry)
+            if e.code == 429:
+                wait_hint = parse_retry_wait(err_body, e.headers)
+                low_eb = err_body.lower()
+                is_quota = any(k in low_eb for k in ("quota", "resource_exhausted", "limit: 0", "exceeded your current", "perday", "per_day", "billing"))
+                if allow_fast_429_retry and (not is_quota) and wait_hint <= 3.0 and attempt < 1:
+                    wait_s = min(2.5, max(0.3, wait_hint))
+                    print(f"  [i] {label} 429 rate limit — quick retry in {wait_s:.1f}s (1/1)...", flush=True)
+                    time.sleep(wait_s)
+                    continue
+                raise RuntimeError(f"{label} API HTTP 429: {err_body}")
             if e.code in (503, 504) and attempt < 1:
                 print(f"  [i] {label} HTTP {e.code} busy — quick retry in 1.5s...", flush=True)
                 time.sleep(1.5)
@@ -1274,13 +1368,37 @@ def load_attachments(raw_paths, cwd):
     block = f"\n\n=== ATTACHED FILES ({len(sections)}) ===\n" + "\n\n".join(sections)
     return True, block, tags, ""
 
+def _parse_api_keys(*raw_vals):
+    out = []
+    seen = set()
+    for rv in raw_vals:
+        for tok in re.split(r"[,;\s\r\n]+", str(rv or "")):
+            k = tok.strip().strip('"').strip("'")
+            if k and k not in seen:
+                seen.add(k)
+                out.append(k)
+    return out
+
+def _key_fp(k):
+    return hashlib.sha256((k or "").encode("utf-8")).hexdigest()[:10]
+
+def _mask_key(k):
+    if not k:
+        return "(not set)"
+    return "****" if len(k) <= 8 else k[:6] + "********"
+
 def main():
-    provider = os.environ.get("TB_AG_PROVIDER", "groq").strip().lower()
-    if provider not in ("groq", "gemini"):
-        provider = "groq"
-    api_key = os.environ.get("TB_AG_API_KEY", "").strip() or os.environ.get("GROQ_API_KEY", "").strip()
-    default_base = "https://generativelanguage.googleapis.com/v1beta/openai" if provider == "gemini" else "https://api.groq.com/openai/v1"
-    default_model = "gemini-4-hydrogen" if provider == "gemini" else "openai/gpt-oss-120b"
+    provider = "gemini"
+    api_keys = _parse_api_keys(
+        os.environ.get("TB_AG_API_KEYS", ""),
+        os.environ.get("TB_AG_API_KEY", ""),
+        os.environ.get("GEMINI_API_KEYS", ""),
+        os.environ.get("GEMINI_API_KEY", ""),
+    )
+    api_key = api_keys[0] if api_keys else ""
+    key_idx = 0
+    default_base = "https://generativelanguage.googleapis.com/v1beta/openai"
+    default_model = "gemini-4-hydrogen"
     api_base = os.environ.get("TB_AG_BASE", default_base).strip() or default_base
     model = os.environ.get("TB_AG_MODEL", default_model).strip() or default_model
     session = sanitize_session(os.environ.get("TB_AG_SESSION", "default"))
@@ -1349,23 +1467,60 @@ def main():
     active_msgs.append({"role": "user", "content": llm_user_content})
 
     think_lbl = "ON" if show_thinking else "OFF"
-    print(f"🤖 [tbrowser-agent v8.5.0] provider={provider} | model={model} | think={think_lbl} | session={session} | memory={len(prior_msgs)} msgs | tools={len(known_subs) or 'all'}")
+    print(f"🤖 [tbrowser-agent v8.5.0] provider=gemini | model={model} | keys={len(api_keys)} | think={think_lbl} | session={session} | memory={len(prior_msgs)} msgs | tools={len(known_subs) or 'all'}")
     if "lite" in model.lower():
         print("  [i] tip: lite model active — use 'tbrowser agent model gemini-4-hydrogen' for deeper reasoning")
     print(f"💾 History: {hist_path}")
     if att_tags:
         print(f"📎 Attached ({len(att_tags)}): {', '.join(att_tags)}")
 
-    alt_provider = os.environ.get("TB_AG_ALT_PROVIDER", "").strip().lower()
-    alt_api_key = os.environ.get("TB_AG_ALT_API_KEY", "").strip()
-    alt_model = os.environ.get("TB_AG_ALT_MODEL", "").strip()
-    alt_base = os.environ.get("TB_AG_ALT_BASE", "").strip()
-    alt_switched = False
     executed_digest = []
     real_ran_count = 0
     fake_retries = 0
     next_tool_choice = "auto"
-    failed_models = set()
+    failed_pairs = set()
+    missing_models = set()
+    auth_bad_keys = set()
+    rate_wait_rounds = 0
+    cooldown_path = os.path.join(tmp_dir, "tbrowser_model_cooldown.json")
+    model_explicit = os.environ.get("TB_AG_MODEL_EXPLICIT", "0") == "1"
+
+    def _load_cd():
+        try:
+            if not os.path.isfile(cooldown_path):
+                return {}
+            raw = json.load(open(cooldown_path, "r", encoding="utf-8"))
+            if not isinstance(raw, dict):
+                return {}
+            now_t = time.time()
+            return {str(k): float(v) for k, v in raw.items() if isinstance(v, (int, float)) and float(v) > now_t}
+        except Exception:
+            return {}
+
+    def _mark_cd(k_str, target, secs):
+        try:
+            cd = _load_cd()
+            ck = f"gemini:{_key_fp(k_str)}:{target}" if k_str else f"gemini:{target}"
+            cd[ck] = time.time() + max(5.0, float(secs))
+            tmp_cd = cooldown_path + ".tmp"
+            fd_cd = os.open(tmp_cd, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd_cd, "w", encoding="utf-8") as fc:
+                json.dump(cd, fc)
+            os.replace(tmp_cd, cooldown_path)
+        except Exception:
+            pass
+
+    def _is_cd(k_str, mdl, cd_map):
+        now_t = time.time()
+        fp = _key_fp(k_str)
+        if cd_map.get(f"gemini:{fp}:__auth__", 0.0) > now_t:
+            return True
+        if cd_map.get(f"gemini:{fp}:{mdl}", 0.0) > now_t:
+            return True
+        if cd_map.get(f"gemini:{mdl}", 0.0) > now_t:
+            return True
+        return False
+
     final_answer = ""
     aborted = False
     turn_tokens = 0
@@ -1375,14 +1530,74 @@ def main():
     import time as _t_mod
     t_start = _t_mod.time()
 
-    def next_alt_model(cur_model, is_overload=False):
-        prio = GEMINI_FALLBACK_PRIORITY if provider == "gemini" else MODEL_FALLBACK_PRIORITY
+    # Startup cooldown skip: prefer healthy backup Gemini key on the SAME strong model before downgrading model!
+    if api_keys:
+        _cd0 = _load_cd()
+        if _is_cd(api_keys[key_idx], model, _cd0):
+            _old_m = model
+            _old_ki = key_idx
+            _rem = int(max(1, max(
+                _cd0.get(f"gemini:{_key_fp(api_keys[key_idx])}:{model}", _t_mod.time()),
+                _cd0.get(f"gemini:{_key_fp(api_keys[key_idx])}:__auth__", _t_mod.time()),
+                _cd0.get(f"gemini:{model}", _t_mod.time()),
+            ) - _t_mod.time()))
+            _found_start = False
+            for _ki in range(len(api_keys)):
+                if not _is_cd(api_keys[_ki], model, _cd0):
+                    key_idx = _ki
+                    api_key = api_keys[_ki]
+                    print(f"  [i] Skipping cooled-down key #{_old_ki+1} ({_mask_key(api_keys[_old_ki])}) on '{model}' ({_rem}s left) -> starting on key #{_ki+1} ({_mask_key(api_key)})", flush=True)
+                    _found_start = True
+                    break
+            if not _found_start and not model_explicit:
+                for _cand in GEMINI_FALLBACK_PRIORITY:
+                    if _cand == model:
+                        continue
+                    for _ki in range(len(api_keys)):
+                        if not _is_cd(api_keys[_ki], _cand, _cd0):
+                            key_idx = _ki
+                            api_key = api_keys[_ki]
+                            model = _cand
+                            print(f"  [i] Skipping cooled-down 'gemini/{_old_m}' ({_rem}s left) -> starting on key #{_ki+1} / '{_cand}'", flush=True)
+                            _found_start = True
+                            break
+                    if _found_start:
+                        break
+
+    def _next_healthy_key_for_model(mdl, include_cd=False):
+        cd_map = _load_cd()
+        for offset in range(1, len(api_keys)):
+            ki = (key_idx + offset) % len(api_keys)
+            k = api_keys[ki]
+            if ki in auth_bad_keys or (ki, mdl) in failed_pairs:
+                continue
+            if include_cd or not _is_cd(k, mdl, cd_map):
+                return ki
+        return None
+
+    def next_alt_model_and_key(cur_model, is_overload=False):
+        cd_map = _load_cd()
+        avail = [m for m in fetch_available_models(api_base, api_key) if m not in missing_models]
+        order = []
+        for pref in GEMINI_FALLBACK_PRIORITY:
+            if pref != cur_model and pref not in missing_models and pref not in order:
+                order.append(pref)
+        for m in avail:
+            if m != cur_model and m not in missing_models and not any(h in m.lower() for h in NON_CHAT_HINTS) and m not in order:
+                order.append(m)
+        for cand in order:
+            for ki in range(len(api_keys)):
+                if ki in auth_bad_keys or (ki, cand) in failed_pairs:
+                    continue
+                if not _is_cd(api_keys[ki], cand, cd_map):
+                    return cand, ki
         if is_overload:
-            for cand in prio:
-                if cand != cur_model and (provider, cand) not in failed_models:
-                    return cand
-        avail = [m for m in fetch_available_models(api_base, api_key) if (provider, m) not in failed_models]
-        return pick_fallback_model(avail, cur_model, provider=provider)
+            for cand in order:
+                for ki in range(len(api_keys)):
+                    if ki in auth_bad_keys or (ki, cand) in failed_pairs:
+                        continue
+                    return cand, ki
+        return None, None
 
     def compact_turn_messages(msgs, keep_tail=8, max_chars=24000):
         total = sum(len(str(m.get("content") or "")) for m in msgs)
@@ -1406,9 +1621,14 @@ def main():
         step_lbl = f"Step {step}/{max_steps}" if max_steps > 0 else f"Step {step}"
         compact_turn_messages(active_msgs)
         resp = None
-        for _fb_try in range(8):
+        max_fb_tries = max(12, len(api_keys) * 5)
+        for _fb_try in range(max_fb_tries):
             try:
-                resp = call_llm(api_base, api_key, model, active_msgs, provider=provider, tool_choice=next_tool_choice)
+                resp = call_llm(
+                    api_base, api_key, model, active_msgs,
+                    provider="gemini", tool_choice=next_tool_choice,
+                    allow_fast_429_retry=(len(api_keys) <= 1),
+                )
                 next_tool_choice = "auto"
                 break
             except KeyboardInterrupt:
@@ -1417,32 +1637,64 @@ def main():
                 break
             except Exception as e:
                 err_s = str(e)
+                low_e = err_s.lower()
+                is_auth = ("HTTP 401" in err_s or "HTTP 403" in err_s or "api_key_invalid" in low_e or "invalid api key" in low_e)
                 is_missing = ("HTTP 404" in err_s or "model_not_found" in err_s)
-                is_overload = ("HTTP 500" in err_s or "HTTP 502" in err_s or "HTTP 503" in err_s or "HTTP 504" in err_s or "UNAVAILABLE" in err_s or "high demand" in err_s.lower())
-                is_rate = ("HTTP 429" in err_s or "rate_limit" in err_s.lower())
-                is_net = ("network error" in err_s.lower() or "connection" in err_s.lower() or "timed out" in err_s.lower() or "dns lookup" in err_s.lower() or "incomplete" in err_s.lower() or "json" in err_s.lower())
-                if is_missing or is_overload:
-                    failed_models.add((provider, model))
-                    alt = next_alt_model(model, is_overload=is_overload)
-                    if alt and (provider, alt) not in failed_models:
-                        why = "overloaded (503/504)" if is_overload else "unavailable (404)"
-                        print(f"  [i] Model '{model}' {why} — auto-switching to '{alt}' (save: tbrowser agent model {alt})", flush=True)
-                        model = alt
+                is_overload = ("HTTP 500" in err_s or "HTTP 502" in err_s or "HTTP 503" in err_s or "HTTP 504" in err_s or "UNAVAILABLE" in err_s or "high demand" in low_e)
+                is_rate = ("HTTP 429" in err_s or "rate_limit" in low_e or "resource_exhausted" in low_e)
+                is_quota = is_rate and any(k in low_e for k in ("quota", "resource_exhausted", "limit: 0", "exceeded your current", "perday", "per_day", "billing"))
+                is_net = ("network error" in low_e or "connection" in low_e or "timed out" in low_e or "dns lookup" in low_e or "incomplete" in low_e or "json" in low_e)
+                if is_auth:
+                    auth_bad_keys.add(key_idx)
+                    _mark_cd(api_key, "__auth__", 600)
+                elif is_rate:
+                    failed_pairs.add((key_idx, model))
+                    _mark_cd(api_key, model, 300 if is_quota else 60)
+                elif is_overload:
+                    failed_pairs.add((key_idx, model))
+                    _mark_cd(api_key, model, 30)
+                elif is_missing:
+                    missing_models.add(model)
+                    _mark_cd("", model, 600)
+                # 1. On 429 / 401 / 403 / 503, FIRST rotate to next healthy Gemini key on SAME strong model!
+                if is_auth or is_rate or is_overload:
+                    alt_ki = _next_healthy_key_for_model(model, include_cd=False)
+                    if alt_ki is None and is_rate and not is_quota:
+                        alt_ki = _next_healthy_key_for_model(model, include_cd=True)
+                    if alt_ki is not None:
+                        old_ki = key_idx
+                        key_idx = alt_ki
+                        api_key = api_keys[key_idx]
+                        why = "401/403 auth error" if is_auth else ("429 quota/rate limit" if is_rate else "overloaded (503/504)")
+                        print(f"  [i] Key #{old_ki+1} ({_mask_key(api_keys[old_ki])}) hit {why} on '{model}' — instantly rotating to key #{key_idx+1} ({_mask_key(api_key)})!", flush=True)
                         continue
-                if (is_missing or is_overload or is_rate or is_net) and not alt_switched and alt_api_key and alt_provider:
-                    old_lbl = f"{provider}/{model}"
-                    provider, api_key, model, api_base = alt_provider, alt_api_key, alt_model, alt_base
-                    alt_switched = True
-                    print(f"  [i] Provider '{old_lbl}' had error ({err_s[:60]}) — auto-failover to {provider}/{model}!", flush=True)
+                # 2. If all keys hit error on this model (or 404), switch to next fallback Gemini model + healthy key
+                if is_missing or is_overload or is_rate:
+                    alt_m, alt_ki = next_alt_model_and_key(model, is_overload=(is_overload or is_rate))
+                    if alt_m and alt_ki is not None:
+                        why = "429 quota/rate limit" if is_rate else ("overloaded (503/504)" if is_overload else "unavailable (404)")
+                        print(f"  [i] Model '{model}' {why} — instantly switching to '{alt_m}' (key #{alt_ki+1}, save: tbrowser agent model {alt_m})", flush=True)
+                        model = alt_m
+                        key_idx = alt_ki
+                        api_key = api_keys[key_idx]
+                        continue
+                if is_rate and not is_quota and rate_wait_rounds < 2:
+                    rate_wait_rounds += 1
+                    failed_pairs.clear()
+                    wait_c = _jitter(4.0)
+                    print(f"  [i] All Gemini keys & models hit 429 — brief cooldown {wait_c:.1f}s & retrying ({rate_wait_rounds}/2)...", flush=True)
+                    _t_mod.sleep(wait_c)
                     continue
                 if (is_overload or is_net) and _fb_try < 6:
-                    failed_models.clear()
+                    failed_pairs.clear()
                     wait_c = _jitter(3.0 if is_net else 2.5)
                     why_c = "Network blip" if is_net else "All models briefly busy"
                     print(f"  [i] {why_c} — cooling down {wait_c:.1f}s & retrying...", flush=True)
                     _t_mod.sleep(wait_c)
                     continue
                 print(f"[!] {err_s}", file=sys.stderr)
+                if is_rate:
+                    print("  [tip] Quota exhausted across all Gemini key(s) — add another with 'tbrowser agent key add <AIza...>' or 'tbrowser agent model gemini-2.5-flash'.", file=sys.stderr)
                 if executed_digest:
                     partial = f"Stopped early ({err_s[:160]})."
                     data["messages"].append({"role": "user", "content": history_user_content, "ts": now_iso()})
@@ -1454,7 +1706,7 @@ def main():
         if aborted:
             break
         if resp is None:
-            print("[!] All fallback models & providers failed.", file=sys.stderr)
+            print("[!] All Gemini keys & fallback models failed.", file=sys.stderr)
             sys.exit(1)
 
         usage = resp.get("usage") or {}
@@ -1463,7 +1715,7 @@ def main():
 
         choices = resp.get("choices") or []
         if not choices:
-            final_answer = "(empty response from Groq)"
+            final_answer = "(empty response from Gemini)"
             break
         msg = choices[0].get("message") or {}
         tool_calls = msg.get("tool_calls") or []

@@ -13,7 +13,7 @@ package com.example.server
  *   search_files, glob_files, fetch_url, undo_last_edit (automatic checkpoint backups!).
  * - Interactive REPL mode when launched with no prompt (`tbrowser -r` or `--repl`) with /commands.
  * - Auto project context (AGENTS.md/CLAUDE.md/.opencode.md + git status), loop-guard,
- *   cross-provider auto-failover (Gemini <-> Groq), token/latency metrics, chmod 600 /tmp history.
+ *   multi-Gemini API key auto-rotation + model fallback, token/latency metrics, chmod 600 /tmp history.
  */
 object TermuxCliRootAgent {
 
@@ -26,8 +26,7 @@ object TermuxCliRootAgent {
     echo "              search_files, glob_files, fetch_url, undo_last_edit (auto checkpoints!)"
     echo "      --yes-all | --allow-root      Auto-run non-root AND root commands (red display + brick-guard!)"
     echo "      --yes | -y                    Auto-run non-root only; ROOT still asks [y/N/q] EVERY time"
-    echo "      --provider <gemini|groq>      Pick AI provider (or shorthand: --gemini | --groq)"
-    echo "      --model <model_id>            Model override (gemini-4-hydrogen | openai/gpt-oss-120b)"
+    echo "      --model <model_id>            Model override (default: gemini-4-hydrogen)"
     echo "      --session <name>              Separate /tmp memory workspace (default: default)"
     echo "      --cwd <dir>                   Working directory for OpenCode file/shell tools"
     echo "      --steps <n|unlimited>         Optional step cap (default: unlimited — runs until done!)"
@@ -69,27 +68,21 @@ _tb_run_root_agent() {
         [ -z "${d}_ra_tmp" ] && _ra_tmp="/tmp"
     fi
 
-    # Load saved keys/defaults from local agent.env without overriding explicit env vars
+    # Load saved Gemini keys/defaults from local agent.env without overriding explicit env vars
+    local _env_gkey="${d}GEMINI_API_KEY"
+    local _env_gkeys="${d}GEMINI_API_KEYS"
     if [ -f "${d}_ra_conf" ]; then
         local _k _v
         while IFS='=' read -r _k _v || [ -n "${d}_k" ]; do
             case "${d}_k" in
                 ""|\#*) continue ;;
-                GROQ_API_KEY)
-                    _v="${d}{_v#\"}"; _v="${d}{_v%\"}"; _v="${d}{_v#\'}"; _v="${d}{_v%\'}"
-                    [ -z "${d}GROQ_API_KEY" ] && GROQ_API_KEY="${d}_v"
-                    ;;
-                GROQ_MODEL)
-                    _v="${d}{_v#\"}"; _v="${d}{_v%\"}"; _v="${d}{_v#\'}"; _v="${d}{_v%\'}"
-                    [ -z "${d}GROQ_MODEL" ] && GROQ_MODEL="${d}_v"
-                    ;;
-                GROQ_API_BASE)
-                    _v="${d}{_v#\"}"; _v="${d}{_v%\"}"; _v="${d}{_v#\'}"; _v="${d}{_v%\'}"
-                    [ -z "${d}GROQ_API_BASE" ] && GROQ_API_BASE="${d}_v"
-                    ;;
                 GEMINI_API_KEY)
                     _v="${d}{_v#\"}"; _v="${d}{_v%\"}"; _v="${d}{_v#\'}"; _v="${d}{_v%\'}"
-                    [ -z "${d}GEMINI_API_KEY" ] && GEMINI_API_KEY="${d}_v"
+                    [ -z "${d}_env_gkey" ] && [ -z "${d}GEMINI_API_KEY" ] && GEMINI_API_KEY="${d}_v"
+                    ;;
+                GEMINI_API_KEYS)
+                    _v="${d}{_v#\"}"; _v="${d}{_v%\"}"; _v="${d}{_v#\'}"; _v="${d}{_v%\'}"
+                    [ -z "${d}_env_gkeys" ] && [ -z "${d}GEMINI_API_KEYS" ] && GEMINI_API_KEYS="${d}_v"
                     ;;
                 GEMINI_MODEL)
                     _v="${d}{_v#\"}"; _v="${d}{_v%\"}"; _v="${d}{_v#\'}"; _v="${d}{_v%\'}"
@@ -98,10 +91,6 @@ _tb_run_root_agent() {
                 GEMINI_API_BASE)
                     _v="${d}{_v#\"}"; _v="${d}{_v%\"}"; _v="${d}{_v#\'}"; _v="${d}{_v%\'}"
                     [ -z "${d}GEMINI_API_BASE" ] && GEMINI_API_BASE="${d}_v"
-                    ;;
-                AGENT_PROVIDER)
-                    _v="${d}{_v#\"}"; _v="${d}{_v%\"}"; _v="${d}{_v#\'}"; _v="${d}{_v%\'}"
-                    [ -z "${d}AGENT_PROVIDER" ] && AGENT_PROVIDER="${d}_v"
                     ;;
                 TBROWSER_AGENT_SESSION)
                     _v="${d}{_v#\"}"; _v="${d}{_v%\"}"; _v="${d}{_v#\'}"; _v="${d}{_v%\'}"
@@ -138,10 +127,27 @@ _tb_run_root_agent() {
     while [ ${d}# -gt 0 ]; do
         case "${d}1" in
             -a|--agent|ask|-r|--root-agent|-ra) shift ;;
-            --provider|-p) _ra_provider_req="${d}2"; shift 2 2>/dev/null || shift ;;
-            --provider=*) _ra_provider_req="${d}{1#*=}"; shift ;;
-            --gemini) _ra_provider_req="gemini"; shift ;;
-            --groq) _ra_provider_req="groq"; shift ;;
+            --provider|-p)
+                local _rpv="${d}(printf '%s' "${d}2" | tr '[:upper:]' '[:lower:]')"
+                if [ "${d}_rpv" = "groq" ]; then
+                    echo "[!] Groq API has been removed. Only Gemini API keys are supported (multi-key rotation enabled)."
+                    return 1
+                fi
+                shift 2 2>/dev/null || shift
+                ;;
+            --provider=*)
+                local _rpv="${d}(printf '%s' "${d}{1#*=}" | tr '[:upper:]' '[:lower:]')"
+                if [ "${d}_rpv" = "groq" ]; then
+                    echo "[!] Groq API has been removed. Only Gemini API keys are supported (multi-key rotation enabled)."
+                    return 1
+                fi
+                shift
+                ;;
+            --gemini) shift ;;
+            --groq)
+                echo "[!] Groq API has been removed. Only Gemini API keys are supported (add keys via: tbrowser agent key add <AIza...>)."
+                return 1
+                ;;
             --session|-s) _ra_session="${d}2"; shift 2 2>/dev/null || shift ;;
             --session=*) _ra_session="${d}{1#*=}"; shift ;;
             --model|-m) _ra_model_override="${d}2"; shift 2 2>/dev/null || shift ;;
@@ -197,68 +203,42 @@ _tb_run_root_agent() {
         esac
     done
 
-    local _ra_provider="${d}{_ra_provider_req:-${d}AGENT_PROVIDER}"
-    if [ -z "${d}_ra_provider" ]; then
-        if [ -n "${d}GEMINI_API_KEY" ]; then
-            _ra_provider="gemini"
-        else
-            _ra_provider="groq"
-        fi
-    fi
-    _ra_provider="${d}(printf '%s' "${d}_ra_provider" | tr '[:upper:]' '[:lower:]')"
-    case "${d}_ra_provider" in
-        google|gemini) _ra_provider="gemini" ;;
-        *) _ra_provider="groq" ;;
-    esac
+    local _ra_raw_keys="${d}GEMINI_API_KEYS,${d}GEMINI_API_KEY"
+    local _ra_keys="" _tok _old_ifs="${d}IFS"
+    IFS=',; 	
+'
+    for _tok in ${d}_ra_raw_keys; do
+        _tok="${d}{_tok#\"}"; _tok="${d}{_tok%\"}"; _tok="${d}{_tok#\'}"; _tok="${d}{_tok%\'}"
+        [ -z "${d}_tok" ] && continue
+        case ",${d}_ra_keys," in
+            *",${d}_tok,"*) ;;
+            *) if [ -z "${d}_ra_keys" ]; then _ra_keys="${d}_tok"; else _ra_keys="${d}_ra_keys,${d}_tok"; fi ;;
+        esac
+    done
+    IFS="${d}_old_ifs"
 
-    local _ra_key="" _ra_model="" _ra_base=""
-    local _ra_alt_prov="" _ra_alt_key="" _ra_alt_model="" _ra_alt_base=""
-    if [ "${d}_ra_provider" = "gemini" ]; then
-        _ra_key="${d}GEMINI_API_KEY"
-        _ra_model="${d}{_ra_model_override:-${d}{GEMINI_MODEL:-gemini-4-hydrogen}}"
-        _ra_base="${d}{GEMINI_API_BASE:-https://generativelanguage.googleapis.com/v1beta/openai}"
-        _ra_alt_prov="groq"
-        _ra_alt_key="${d}GROQ_API_KEY"
-        _ra_alt_model="${d}{GROQ_MODEL:-openai/gpt-oss-120b}"
-        _ra_alt_base="${d}{GROQ_API_BASE:-https://api.groq.com/openai/v1}"
-    else
-        _ra_key="${d}GROQ_API_KEY"
-        _ra_model="${d}{_ra_model_override:-${d}{GROQ_MODEL:-openai/gpt-oss-120b}}"
-        _ra_base="${d}{GROQ_API_BASE:-https://api.groq.com/openai/v1}"
-        _ra_alt_prov="gemini"
-        _ra_alt_key="${d}GEMINI_API_KEY"
-        _ra_alt_model="${d}{GEMINI_MODEL:-gemini-4-hydrogen}"
-        _ra_alt_base="${d}{GEMINI_API_BASE:-https://generativelanguage.googleapis.com/v1beta/openai}"
-    fi
+    local _ra_provider="gemini"
+    local _ra_key="${d}{_ra_keys%%,*}"
+    local _ra_model="${d}{_ra_model_override:-${d}{GEMINI_MODEL:-gemini-4-hydrogen}}"
+    local _ra_base="${d}{GEMINI_API_BASE:-https://generativelanguage.googleapis.com/v1beta/openai}"
 
     local _ra_prompt="${d}{_ra_prompt_parts[*]}"
-    if [ -z "${d}_ra_key" ]; then
-        # Smart fallback if only the alternate provider key is saved
-        if [ -n "${d}_ra_alt_key" ]; then
-            _ra_provider="${d}_ra_alt_prov"
-            _ra_key="${d}_ra_alt_key"
-            _ra_model="${d}{_ra_model_override:-${d}_ra_alt_model}"
-            _ra_base="${d}_ra_alt_base"
-            _ra_alt_key=""
-        else
-            echo "[!] No API key configured for provider '${d}_ra_provider'."
-            echo "    Save Gemini key: tbrowser agent gemini-key <KEY>"
-            echo "    Save Groq key  : tbrowser agent key <gsk_...>"
-            return 1
-        fi
+    if [ -z "${d}_ra_keys" ]; then
+        echo "[!] No Gemini API key configured."
+        echo "    Save key(s) : tbrowser agent key <AIza...>[,<AIza2...>]"
+        echo "    Add backup  : tbrowser agent key add <AIza...>"
+        return 1
     fi
 
     TB_RA_PROMPT="${d}_ra_prompt" \
     TB_RA_ATTACH="${d}_ra_attach_str" \
-    TB_RA_PROVIDER="${d}_ra_provider" \
+    TB_RA_PROVIDER="gemini" \
     TB_RA_SESSION="${d}_ra_session" \
     TB_RA_API_KEY="${d}_ra_key" \
+    TB_RA_API_KEYS="${d}_ra_keys" \
     TB_RA_MODEL="${d}_ra_model" \
+    TB_RA_MODEL_EXPLICIT="${d}([ -n "${d}_ra_model_override" ] && echo 1 || echo 0)" \
     TB_RA_BASE="${d}_ra_base" \
-    TB_RA_ALT_PROVIDER="${d}_ra_alt_prov" \
-    TB_RA_ALT_API_KEY="${d}_ra_alt_key" \
-    TB_RA_ALT_MODEL="${d}_ra_alt_model" \
-    TB_RA_ALT_BASE="${d}_ra_alt_base" \
     TB_RA_TMP="${d}_ra_tmp" \
     TB_RA_CWD="${d}_ra_cwd" \
     TB_RA_CWD_EXPLICIT="${d}_ra_cwd_explicit" \
@@ -274,7 +254,7 @@ _tb_run_root_agent() {
     TB_RA_INSPECT_DEPTH="${d}_ra_inspect_depth" \
     TB_RA_BLOCKED_PORT="${d}{PORT:-8765}" \
     python3 -c 'import os; exec(compile(os.fdopen(3, "r", encoding="utf-8").read(), "<tbrowser-root-agent>", "exec"))' 3<<'TBROOTAGENTPY'
-import contextlib, datetime, difflib, fnmatch, gzip, http.client, json, os, random, re, shutil, signal, socket, ssl, stat, subprocess, sys, threading, time, urllib.error, urllib.parse, urllib.request, xml.etree.ElementTree as ET
+import contextlib, datetime, difflib, fnmatch, gzip, hashlib, http.client, json, os, random, re, shutil, signal, socket, ssl, stat, subprocess, sys, threading, time, urllib.error, urllib.parse, urllib.request, xml.etree.ElementTree as ET
 
 NO_COLOR = os.environ.get("NO_COLOR", "") == "1"
 
@@ -310,15 +290,6 @@ ROOT_CMD_TOKEN_RE = re.compile(
 
 RETRY_IN_RE = re.compile(r"try again in\s+([0-9]+(?:\.[0-9]+)?)\s*(ms|s)\b", re.IGNORECASE)
 NON_CHAT_HINTS = ("whisper", "embed", "tts", "playai", "guard", "safeguard", "compound", "imagen", "veo", "audio", "aqa", "rerank", "distil", "moderation")
-GROQ_FALLBACK_PRIORITY = [
-    "openai/gpt-oss-120b",
-    "openai/gpt-oss-20b",
-    "qwen/qwen3.8-27b",
-    "qwen/qwen3-32b",
-    "moonshotai/kimi-k2-instruct",
-    "llama-3.1-8b-instant",
-    "allam-2-7b",
-]
 GEMINI_FALLBACK_PRIORITY = [
     "gemini-4-hydrogen",
     "gemini-2.5-flash",
@@ -755,7 +726,7 @@ def load_project_context(cwd):
             pass
     return "\n\n".join(parts)
 
-def print_header(provider, model, cwd, uid, session, hist_path, auto_yes, auto_root, no_exec, has_alt, repl_mode, inspect_mode=False, show_thinking=True):
+def print_header(provider, model, cwd, uid, session, hist_path, auto_yes, auto_root, no_exec, key_count, repl_mode, inspect_mode=False, show_thinking=True):
     if inspect_mode:
         suffix = "PLAN-ONLY" if no_exec else ("AUTO-ALL" if auto_root else ("AUTO-FIX" if auto_yes else "VERIFY"))
         mode = f"INSPECT (-i) | {suffix}"
@@ -769,10 +740,10 @@ def print_header(provider, model, cwd, uid, session, hist_path, auto_yes, auto_r
         mode = "AUTO NON-ROOT | ROOT=Y/N"
     else:
         mode = "INTERACTIVE | ROOT=Y/N"
-    failover = "ON" if has_alt else "same-provider"
+    rot_lbl = f"{key_count} keys (auto-rotate)" if key_count > 1 else ("1 key" if key_count == 1 else "0 keys")
     print(dim("╭──────────────────────────────────────────────────────────────╮"))
     print(dim("│ ") + white_bold("OPENCODE ROOT AGENT ULTRA v8.5.0") + dim(" • 0% tbrowser • ") + red_bold("ROOT GUARD ON") + dim(" │"))
-    print(dim("│ ") + dim("provider: ") + white(provider) + dim("  model: ") + white(model) + dim("  failover: ") + cyan(failover))
+    print(dim("│ ") + dim("provider: ") + white("gemini") + dim("  model: ") + white(model) + dim("  keys: ") + cyan(rot_lbl))
     print(dim("│ ") + dim("cwd: ") + white(cwd) + dim("  uid: ") + (red_bold(str(uid)) if uid == 0 else green(str(uid))) + dim("  mode: ") + white(mode))
     print(dim("│ ") + dim("session: ") + white(session) + dim("  memory: ") + dim(hist_path))
     print(dim("│ ") + dim("tools: ") + cyan("10 OpenCode tools") + dim(" | ") + white("AI") + dim(" / ") + green("shell") + dim(" / ") + red_bold("root") + dim(" | ") + cyan("think: " + ("ON" if show_thinking else "OFF")))
@@ -923,12 +894,11 @@ def fetch_available_models(api_base, api_key):
                 time.sleep(0.8)
     return []
 
-def pick_fallback_model(models, failed_model, provider):
+def pick_fallback_model(models, failed_model, provider="gemini"):
     chat = [m for m in models if m != failed_model and not any(h in m.lower() for h in NON_CHAT_HINTS)]
     if not chat:
         return None
-    prio = GEMINI_FALLBACK_PRIORITY if provider == "gemini" else GROQ_FALLBACK_PRIORITY
-    for pref in prio:
+    for pref in GEMINI_FALLBACK_PRIORITY:
         if pref != failed_model and pref in chat:
             return pref
     return chat[0]
@@ -1058,8 +1028,8 @@ def sanitize_messages_for_llm(messages):
         out.append({"role": "user", "content": "Continue and respond directly or call the appropriate tool."})
     return out
 
-def call_llm(api_base, api_key, model, messages, provider, tool_choice="auto"):
-    label = "Gemini" if provider == "gemini" else "Groq"
+def call_llm(api_base, api_key, model, messages, provider="gemini", tool_choice="auto", allow_fast_429_retry=True):
+    label = "Gemini"
     url = api_base.rstrip("/") + "/chat/completions"
     safe_messages = sanitize_messages_for_llm(messages)
     payload = {
@@ -1107,15 +1077,21 @@ def call_llm(api_base, api_key, model, messages, provider, tool_choice="auto"):
             except Exception:
                 pass
             if e.code == 400 and tool_choice != "auto" and ("tool_choice" in err_body.lower() or "required" in err_body.lower()):
-                return call_llm(api_base, api_key, model, safe_messages, provider, tool_choice="auto")
+                return call_llm(api_base, api_key, model, safe_messages, provider, tool_choice="auto", allow_fast_429_retry=allow_fast_429_retry)
             if e.code == 400 and "model turn" in err_body.lower() and attempt == 0:
                 fixed = list(safe_messages) + [{"role": "user", "content": "Respond clearly to the user request now."}]
-                return call_llm(api_base, api_key, model, fixed, provider, tool_choice="auto")
-            if e.code == 429 and attempt < 4:
-                wait_s = _jitter(parse_retry_wait(err_body, e.headers))
-                print(white(f"  [i] {label} 429 rate limit — waiting {wait_s:.1f}s & retrying ({attempt + 1}/4)..."), flush=True)
-                time.sleep(wait_s)
-                continue
+                return call_llm(api_base, api_key, model, fixed, provider, tool_choice="auto", allow_fast_429_retry=allow_fast_429_retry)
+            if e.code == 429:
+                wait_hint = parse_retry_wait(err_body, e.headers)
+                low_eb = err_body.lower()
+                is_quota = any(k in low_eb for k in ("quota", "resource_exhausted", "limit: 0", "exceeded your current", "perday", "per_day", "billing"))
+                # Fast-fail immediately on quota exhaustion, slow 429, or when backup Gemini keys exist!
+                if allow_fast_429_retry and (not is_quota) and wait_hint <= 3.0 and attempt < 1:
+                    wait_s = min(2.5, max(0.3, wait_hint))
+                    print(white(f"  [i] {label} 429 rate limit — quick retry in {wait_s:.1f}s (1/1)..."), flush=True)
+                    time.sleep(wait_s)
+                    continue
+                raise RuntimeError(f"{label} API HTTP 429: {err_body}")
             if e.code in (503, 504) and attempt < 1:
                 print(white(f"  [i] {label} HTTP {e.code} busy — quick retry in 1.5s..."), flush=True)
                 time.sleep(1.5)
@@ -1567,20 +1543,40 @@ def tool_fetch_url(args, blocked_port):
     except Exception as e:
         return False, f"Fetch error: {e}", ""
 
+def _parse_api_keys(*raw_vals):
+    out = []
+    seen = set()
+    for rv in raw_vals:
+        for tok in re.split(r"[,;\s\r\n]+", str(rv or "")):
+            k = tok.strip().strip('"').strip("'")
+            if k and k not in seen:
+                seen.add(k)
+                out.append(k)
+    return out
+
+def _key_fp(k):
+    return hashlib.sha256((k or "").encode("utf-8")).hexdigest()[:10]
+
+def _mask_key(k):
+    if not k:
+        return "(not set)"
+    return "****" if len(k) <= 8 else k[:6] + "********"
+
 class AgentState:
     def __init__(self):
-        self.provider = os.environ.get("TB_RA_PROVIDER", "groq").strip().lower()
-        if self.provider not in ("groq", "gemini"):
-            self.provider = "groq"
-        self.api_key = os.environ.get("TB_RA_API_KEY", "").strip()
-        d_base = "https://generativelanguage.googleapis.com/v1beta/openai" if self.provider == "gemini" else "https://api.groq.com/openai/v1"
-        d_model = "gemini-4-hydrogen" if self.provider == "gemini" else "openai/gpt-oss-120b"
+        self.provider = "gemini"
+        self.api_keys = _parse_api_keys(
+            os.environ.get("TB_RA_API_KEYS", ""),
+            os.environ.get("TB_RA_API_KEY", ""),
+            os.environ.get("GEMINI_API_KEYS", ""),
+            os.environ.get("GEMINI_API_KEY", ""),
+        )
+        self.key_idx = 0
+        self.api_key = self.api_keys[0] if self.api_keys else ""
+        d_base = "https://generativelanguage.googleapis.com/v1beta/openai"
+        d_model = "gemini-4-hydrogen"
         self.api_base = os.environ.get("TB_RA_BASE", d_base).strip() or d_base
         self.model = os.environ.get("TB_RA_MODEL", d_model).strip() or d_model
-        self.alt_provider = os.environ.get("TB_RA_ALT_PROVIDER", "").strip().lower()
-        self.alt_api_key = os.environ.get("TB_RA_ALT_API_KEY", "").strip()
-        self.alt_model = os.environ.get("TB_RA_ALT_MODEL", "").strip()
-        self.alt_base = os.environ.get("TB_RA_ALT_BASE", "").strip()
         self.session = sanitize_session(os.environ.get("TB_RA_SESSION", "default"))
         self.tmp_dir = os.environ.get("TB_RA_TMP", "/tmp").strip() or "/tmp"
         self.cwd = resolve_path(os.getcwd(), os.environ.get("TB_RA_CWD", os.getcwd()))
@@ -1612,19 +1608,103 @@ class AgentState:
         os.makedirs(self.tmp_dir, exist_ok=True)
         self.hist_path = os.path.join(self.tmp_dir, f"tbrowser_root_agent_history_{self.session}.json")
         self.log_path = os.path.join(self.tmp_dir, f"tbrowser_root_agent_prompts_{self.session}.log")
+        self.cooldown_path = os.path.join(self.tmp_dir, "tbrowser_model_cooldown.json")
+        self.model_explicit = os.environ.get("TB_RA_MODEL_EXPLICIT", "0") == "1"
         self.data = load_history(self.hist_path, self.session, self.reset)
         self.total_tokens = 0
         self.models_cache = {}
+        self._skip_cooled_startup_model()
 
-    def switch_to_alt_provider(self):
-        if not self.alt_api_key or not self.alt_provider:
-            return False
-        old_p, old_k, old_m, old_b = self.provider, self.api_key, self.model, self.api_base
-        self.provider, self.api_key, self.model, self.api_base = (
-            self.alt_provider, self.alt_api_key, self.alt_model, self.alt_base
-        )
-        self.alt_provider, self.alt_api_key, self.alt_model, self.alt_base = old_p, old_k, old_m, old_b
-        return True
+    def _load_cooldowns(self):
+        try:
+            if not os.path.isfile(self.cooldown_path):
+                return {}
+            raw = json.load(open(self.cooldown_path, "r", encoding="utf-8"))
+            if not isinstance(raw, dict):
+                return {}
+            now_t = time.time()
+            return {str(k): float(v) for k, v in raw.items() if isinstance(v, (int, float)) and float(v) > now_t}
+        except Exception:
+            return {}
+
+    def _mark_cooldown(self, key_str, target, seconds):
+        try:
+            cd = self._load_cooldowns()
+            ck = f"gemini:{_key_fp(key_str)}:{target}" if key_str else f"gemini:{target}"
+            cd[ck] = time.time() + max(5.0, float(seconds))
+            _write_secure(self.cooldown_path, json.dumps(cd))
+        except Exception:
+            pass
+
+    def _is_cooled(self, key_str, model, cd_map=None):
+        cd = cd_map if cd_map is not None else self._load_cooldowns()
+        now_t = time.time()
+        if key_str:
+            fp = _key_fp(key_str)
+            if cd.get(f"gemini:{fp}:__auth__", 0.0) > now_t:
+                return True
+            if cd.get(f"gemini:{fp}:{model}", 0.0) > now_t:
+                return True
+        if cd.get(f"gemini:{model}", 0.0) > now_t:
+            return True
+        return False
+
+    def _skip_cooled_startup_model(self):
+        if not self.api_keys:
+            return
+        cd = self._load_cooldowns()
+        cur_k = self.api_keys[self.key_idx]
+        if not self._is_cooled(cur_k, self.model, cd):
+            return
+        now_t = time.time()
+        fp = _key_fp(cur_k)
+        rem = int(max(1, max(
+            cd.get(f"gemini:{fp}:{self.model}", now_t),
+            cd.get(f"gemini:{fp}:__auth__", now_t),
+            cd.get(f"gemini:{self.model}", now_t),
+        ) - now_t))
+        # Prefer healthy backup Gemini key on the SAME strong model before downgrading model!
+        for ki, cand_k in enumerate(self.api_keys):
+            if not self._is_cooled(cand_k, self.model, cd):
+                old_ki = self.key_idx
+                self.key_idx = ki
+                self.api_key = cand_k
+                print(yellow(f"  [i] Skipping cooled-down key #{old_ki+1} ({_mask_key(cur_k)}) on '{self.model}' ({rem}s left) -> starting on key #{ki+1} ({_mask_key(cand_k)})"), flush=True)
+                return
+        if self.model_explicit:
+            return
+        for cand in GEMINI_FALLBACK_PRIORITY:
+            if cand == self.model:
+                continue
+            for ki, cand_k in enumerate(self.api_keys):
+                if not self._is_cooled(cand_k, cand, cd):
+                    print(yellow(f"  [i] Skipping cooled-down 'gemini/{self.model}' ({rem}s left) -> starting on key #{ki+1} / '{cand}'"), flush=True)
+                    self.key_idx = ki
+                    self.api_key = cand_k
+                    self.model = cand
+                    return
+
+    def print_key_pool(self):
+        if not self.api_keys:
+            print(dim("  (no Gemini keys configured)"))
+            return
+        cd = self._load_cooldowns()
+        now_t = time.time()
+        for i, k in enumerate(self.api_keys):
+            fp = _key_fp(k)
+            tag = "active" if i == self.key_idx else ("primary" if i == 0 else "backup")
+            cools = []
+            auth_rem = int(cd.get(f"gemini:{fp}:__auth__", 0.0) - now_t)
+            if auth_rem > 0:
+                cools.append(f"auth {auth_rem}s")
+            for ck, cv in cd.items():
+                if ck.startswith(f"gemini:{fp}:") and not ck.endswith(":__auth__"):
+                    rem = int(cv - now_t)
+                    if rem > 0:
+                        mdl_nm = ck.split(":", 2)[2]
+                        cools.append(f"{mdl_nm} {rem}s")
+            st_lbl = yellow("⚠ " + ", ".join(cools)) if cools else green("ready")
+            print(white(f"  #{i+1} [{tag}] {_mask_key(k)}  ") + st_lbl)
 
 MAX_ATTACH_BYTES = 262144
 MAX_ATTACH_CHARS = 24000
@@ -2182,9 +2262,10 @@ def run_turn(st, prompt, attachments=None, inspect_mode=False, inspect_root="", 
     real_exec_counts = {"shell": 0, "root": 0, "file": 0, "other": (insp_stats.get("read_files", 0) or 1) if inspect_mode else 0}
     if inspect_mode:
         executed_digest.append(insp_tag)
-    missing_keys = set()
-    overloaded_keys = set()
-    alt_switched = False
+    failed_pairs = set()
+    missing_models = set()
+    auth_bad_keys = set()
+    rate_wait_rounds = 0
     turn_tokens = 0
     steps_used = 0
     last_call_sig = ""
@@ -2197,22 +2278,45 @@ def run_turn(st, prompt, attachments=None, inspect_mode=False, inspect_root="", 
     last_tool_note = ""
     next_tool_choice = "auto"
 
-    def next_alt_model(is_overload=False):
-        prio = GEMINI_FALLBACK_PRIORITY if st.provider == "gemini" else GROQ_FALLBACK_PRIORITY
-        banned = missing_keys | overloaded_keys
-        if st.provider not in st.models_cache:
-            st.models_cache[st.provider] = fetch_available_models(st.api_base, st.api_key)
-        avail_all = st.models_cache[st.provider]
-        if avail_all:
-            cands = [m for m in avail_all if (st.provider, m) not in banned]
-            picked = pick_fallback_model(cands, st.model, st.provider)
-            if picked:
-                return picked
-        if is_overload:
-            for cand in prio:
-                if cand != st.model and (st.provider, cand) not in banned:
-                    return cand
+    def _next_healthy_key_for_model(mdl, include_cd=False):
+        cd_map = st._load_cooldowns()
+        for offset in range(1, len(st.api_keys)):
+            ki = (st.key_idx + offset) % len(st.api_keys)
+            if ki in auth_bad_keys or (ki, mdl) in failed_pairs:
+                continue
+            if include_cd or not st._is_cooled(st.api_keys[ki], mdl, cd_map):
+                return ki
         return None
+
+    def next_alt_model_and_key(is_overload=False):
+        cd_map = st._load_cooldowns()
+        if "gemini" not in st.models_cache:
+            st.models_cache["gemini"] = fetch_available_models(st.api_base, st.api_key)
+        avail_all = st.models_cache["gemini"]
+        order = []
+        for pref in GEMINI_FALLBACK_PRIORITY:
+            if pref != st.model and pref not in missing_models and pref not in order:
+                order.append(pref)
+        for m in avail_all:
+            if m != st.model and m not in missing_models and not any(h in m.lower() for h in NON_CHAT_HINTS) and m not in order:
+                order.append(m)
+        for cand in order:
+            for ki in range(len(st.api_keys)):
+                if ki in auth_bad_keys or (ki, cand) in failed_pairs:
+                    continue
+                if not st._is_cooled(st.api_keys[ki], cand, cd_map):
+                    return cand, ki
+        if is_overload:
+            for cand in order:
+                for ki in range(len(st.api_keys)):
+                    if ki in auth_bad_keys or (ki, cand) in failed_pairs:
+                        continue
+                    return cand, ki
+        return None, None
+
+    def next_alt_model(is_overload=False):
+        alt_m, _ = next_alt_model_and_key(is_overload=is_overload)
+        return alt_m
 
     def compact_turn_messages(msgs, keep_tail=8, max_chars=24000):
         total = sum(len(str(m.get("content") or "")) for m in msgs)
@@ -2236,9 +2340,14 @@ def run_turn(st, prompt, attachments=None, inspect_mode=False, inspect_root="", 
         step_lbl = f"Step {step}/{st.max_steps}" if st.max_steps > 0 else f"Step {step}"
         compact_turn_messages(active_msgs)
         resp = None
-        for _fb_try in range(8):
+        max_fb_tries = max(12, len(st.api_keys) * 5)
+        for _fb_try in range(max_fb_tries):
             try:
-                resp = call_llm(st.api_base, st.api_key, st.model, active_msgs, st.provider, tool_choice=next_tool_choice)
+                resp = call_llm(
+                    st.api_base, st.api_key, st.model, active_msgs,
+                    "gemini", tool_choice=next_tool_choice,
+                    allow_fast_429_retry=(len(st.api_keys) <= 1),
+                )
                 next_tool_choice = "auto"
                 break
             except KeyboardInterrupt:
@@ -2247,37 +2356,64 @@ def run_turn(st, prompt, attachments=None, inspect_mode=False, inspect_root="", 
                 break
             except Exception as e:
                 err_s = str(e)
+                low_e = err_s.lower()
+                is_auth = ("HTTP 401" in err_s or "HTTP 403" in err_s or "api_key_invalid" in low_e or "invalid api key" in low_e)
                 is_missing = ("HTTP 404" in err_s or "model_not_found" in err_s)
-                is_overload = ("HTTP 500" in err_s or "HTTP 502" in err_s or "HTTP 503" in err_s or "HTTP 504" in err_s or "UNAVAILABLE" in err_s or "high demand" in err_s.lower())
-                is_rate = ("HTTP 429" in err_s or "rate_limit" in err_s.lower())
-                is_net = ("network error" in err_s.lower() or "connection" in err_s.lower() or "timed out" in err_s.lower() or "dns lookup" in err_s.lower() or "incomplete" in err_s.lower() or "json" in err_s.lower())
-                if is_missing or is_overload:
-                    if is_missing:
-                        missing_keys.add((st.provider, st.model))
-                    else:
-                        overloaded_keys.add((st.provider, st.model))
-                    alt = next_alt_model(is_overload=is_overload)
-                    if alt and (st.provider, alt) not in (missing_keys | overloaded_keys):
-                        why = "overloaded (503/504)" if is_overload else "unavailable (404)"
-                        print(white(f"  [i] Model '{st.model}' {why} — switching to '{alt}'"), flush=True)
-                        st.model = alt
+                is_overload = ("HTTP 500" in err_s or "HTTP 502" in err_s or "HTTP 503" in err_s or "HTTP 504" in err_s or "UNAVAILABLE" in err_s or "high demand" in low_e)
+                is_rate = ("HTTP 429" in err_s or "rate_limit" in low_e or "resource_exhausted" in low_e)
+                is_quota = is_rate and any(k in low_e for k in ("quota", "resource_exhausted", "limit: 0", "exceeded your current", "perday", "per_day", "billing"))
+                is_net = ("network error" in low_e or "connection" in low_e or "timed out" in low_e or "dns lookup" in low_e or "incomplete" in low_e or "json" in low_e)
+                if is_auth:
+                    auth_bad_keys.add(st.key_idx)
+                    st._mark_cooldown(st.api_key, "__auth__", 600)
+                elif is_rate:
+                    failed_pairs.add((st.key_idx, st.model))
+                    st._mark_cooldown(st.api_key, st.model, 300 if is_quota else 60)
+                elif is_overload:
+                    failed_pairs.add((st.key_idx, st.model))
+                    st._mark_cooldown(st.api_key, st.model, 30)
+                elif is_missing:
+                    missing_models.add(st.model)
+                    st._mark_cooldown("", st.model, 600)
+                # 1. On 429 / 401 / 403 / 503, FIRST rotate to next healthy Gemini key on SAME strong model!
+                if is_auth or is_rate or is_overload:
+                    alt_ki = _next_healthy_key_for_model(st.model, include_cd=False)
+                    if alt_ki is None and is_rate and not is_quota:
+                        alt_ki = _next_healthy_key_for_model(st.model, include_cd=True)
+                    if alt_ki is not None:
+                        old_ki = st.key_idx
+                        st.key_idx = alt_ki
+                        st.api_key = st.api_keys[st.key_idx]
+                        why = "401/403 auth error" if is_auth else ("429 quota/rate limit" if is_rate else "overloaded (503/504)")
+                        print(yellow(f"  [i] Key #{old_ki+1} ({_mask_key(st.api_keys[old_ki])}) hit {why} on '{st.model}' — instantly rotating to key #{st.key_idx+1} ({_mask_key(st.api_key)})!"), flush=True)
                         continue
-                if (is_missing or is_overload or is_rate or is_net) and not alt_switched and st.alt_api_key:
-                    old_label = f"{st.provider}/{st.model}"
-                    if st.switch_to_alt_provider():
-                        alt_switched = True
-                        overloaded_keys.clear()
-                        print(yellow(f"  [i] Provider '{old_label}' had error ({err_s[:60]}) — auto-failover to {st.provider}/{st.model}!"), flush=True)
+                # 2. If all keys exhausted on this model (or 404), switch to next fallback Gemini model + healthy key
+                if is_missing or is_overload or is_rate:
+                    alt_m, alt_ki = next_alt_model_and_key(is_overload=(is_overload or is_rate))
+                    if alt_m and alt_ki is not None:
+                        why = "429 quota/rate limit" if is_rate else ("overloaded (503/504)" if is_overload else "unavailable (404)")
+                        print(yellow(f"  [i] Model '{st.model}' {why} — instantly switching to '{alt_m}' (key #{alt_ki+1})"), flush=True)
+                        st.model = alt_m
+                        st.key_idx = alt_ki
+                        st.api_key = st.api_keys[st.key_idx]
                         continue
+                if is_rate and not is_quota and rate_wait_rounds < 2:
+                    rate_wait_rounds += 1
+                    failed_pairs.clear()
+                    wait_c = _jitter(4.0)
+                    print(yellow(f"  [i] All Gemini keys & models hit 429 — brief cooldown {wait_c:.1f}s & retrying ({rate_wait_rounds}/2)..."), flush=True)
+                    time.sleep(wait_c)
+                    continue
                 if (is_overload or is_net) and _fb_try < 6:
-                    # Cooldown retry before giving up if provider/network transiently hiccuped
-                    overloaded_keys.clear()
+                    failed_pairs.clear()
                     wait_c = _jitter(3.0 if is_net else 2.5)
                     why_c = "Network blip" if is_net else "All models briefly busy"
                     print(white(f"  [i] {why_c} — cooling down {wait_c:.1f}s & retrying..."), flush=True)
                     time.sleep(wait_c)
                     continue
                 print(red_bold(f"[!] {err_s}"), file=sys.stderr)
+                if is_rate:
+                    print(yellow("  [tip] Quota exhausted across all Gemini key(s) — add another with 'tbrowser agent key add <AIza...>' or '--model gemini-2.5-flash'."), file=sys.stderr)
                 if executed_digest:
                     partial = f"Stopped early ({err_s[:160]})."
                     st.data["messages"].append({"role": "user", "content": prompt, "ts": now_iso()})
@@ -2289,7 +2425,7 @@ def run_turn(st, prompt, attachments=None, inspect_mode=False, inspect_root="", 
         if aborted:
             break
         if resp is None:
-            print(red_bold("[!] All fallback models & providers failed."), file=sys.stderr)
+            print(red_bold("[!] All Gemini keys & fallback models failed."), file=sys.stderr)
             return 1
 
         usage = resp.get("usage") or {}
@@ -2751,12 +2887,15 @@ def run_repl(st, initial_attachments=None):
             print(white("  /think [on|off]      Toggle live Thinking -> Act -> Observe boxes"))
             print(white("  /attach <file>       Attach file to next message (repeatable)"))
             print(white("  /detach              Clear queued attachments"))
-            print(white("  /model <id>          Switch active model mid-session"))
-            print(white("  /provider <p>        Switch provider (gemini|groq) if key configured"))
+            print(white("  /model <id>          Switch active Gemini model mid-session"))
+            print(white("  /keys                List masked Gemini API key pool & cooldowns"))
             print(white("  /undo                Revert last write_file/edit_file checkpoint"))
             print(white("  /cd <dir>            Change working directory"))
             print(white("  /clear               Reset /tmp memory for this session"))
             print(white("  /exit                Exit REPL"))
+            continue
+        if text == "/keys":
+            st.print_key_pool()
             continue
         if text == "/reports":
             r_files = sorted(
@@ -2826,13 +2965,10 @@ def run_repl(st, initial_attachments=None):
             continue
         if text.startswith("/provider "):
             want = text[10:].strip().lower()
-            if want == st.provider:
-                print(white(f"  Already using {st.provider}"))
-            elif want == st.alt_provider and st.alt_api_key:
-                st.switch_to_alt_provider()
-                print(green(f"  ✓ Switched provider -> {st.provider}/{st.model}"))
+            if want in ("gemini", "google"):
+                print(white("  Already using gemini (Gemini-only multi-key mode)"))
             else:
-                print(red(f"  ✗ Cannot switch to '{want}' (missing key or unknown provider)."))
+                print(red(f"  ✗ Groq API removed — only 'gemini' is supported (use /keys to check pool)."))
             continue
         if text.startswith("/cd "):
             nxt = resolve_path(st.cwd, text[4:].strip())
@@ -2855,12 +2991,12 @@ def main():
     repl_mode = force_repl or (not prompt and not attachments and not st.inspect_mode)
     uid = os.geteuid() if hasattr(os, "geteuid") else -1
 
-    print_header(st.provider, st.model, st.cwd, uid, st.session, st.hist_path, st.auto_yes, st.auto_root, st.no_exec, bool(st.alt_api_key), repl_mode, inspect_mode=st.inspect_mode, show_thinking=st.show_thinking)
+    print_header(st.provider, st.model, st.cwd, uid, st.session, st.hist_path, st.auto_yes, st.auto_root, st.no_exec, len(st.api_keys), repl_mode, inspect_mode=st.inspect_mode, show_thinking=st.show_thinking)
 
     if repl_mode:
         if not prompt and not attachments and not sys.stdin.isatty():
             # Allow piped one-shot or graceful hint in non-TTY
-            print(white("Usage: tbrowser -r [-i] [-a \"<prompt>\"] [--attach <file>] [--inspect-root <dir>] [--yes-all] [--provider gemini|groq] [--model <id>] [--session <name>] [--cwd <dir>] [--steps <n>] [--no-exec] [--new]"))
+            print(white("Usage: tbrowser -r [-i] [-a \"<prompt>\"] [--attach <file>] [--inspect-root <dir>] [--yes-all] [--model <id>] [--session <name>] [--cwd <dir>] [--steps <n>] [--no-exec] [--new]"))
             sys.exit(1)
         sys.exit(run_repl(st, initial_attachments=attachments))
     sys.exit(run_turn(st, prompt, attachments=attachments, inspect_mode=st.inspect_mode, inspect_root=st.inspect_root, inspect_depth=st.inspect_depth))

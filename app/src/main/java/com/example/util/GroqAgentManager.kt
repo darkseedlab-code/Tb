@@ -19,24 +19,17 @@ import java.util.TimeZone
 import java.util.concurrent.TimeUnit
 
 /**
- * Groq AI Browser Automation Agent backend with persistent tmp session history
- * and strict allowlist validation for tbrowser commands.
+ * Gemini-only AI Browser Automation Agent backend with multi-API-key rotation,
+ * per-key cooldown tracking, persistent tmp session history, and strict allowlist
+ * validation for tbrowser commands.
  */
 object GroqAgentManager {
 
-    const val DEFAULT_API_BASE = "https://api.groq.com/openai/v1"
     const val DEFAULT_GEMINI_API_BASE = "https://generativelanguage.googleapis.com/v1beta/openai"
-    const val DEFAULT_MODEL = "openai/gpt-oss-120b"
+    const val DEFAULT_API_BASE = DEFAULT_GEMINI_API_BASE
     const val DEFAULT_GEMINI_MODEL = "gemini-4-hydrogen"
+    const val DEFAULT_MODEL = DEFAULT_GEMINI_MODEL
     const val DEFAULT_SESSION = "default"
-    private val MODEL_FALLBACK_PRIORITY = listOf(
-        "openai/gpt-oss-120b",
-        "openai/gpt-oss-20b",
-        "qwen/qwen3.8-27b",
-        "llama-3.3-70b-versatile",
-        "llama-3.1-8b-instant",
-        "meta-llama/llama-4-scout-17b-16e-instruct"
-    )
     private val GEMINI_FALLBACK_PRIORITY = listOf(
         "gemini-4-hydrogen",
         "gemini-2.5-flash",
@@ -51,17 +44,18 @@ object GroqAgentManager {
     )
     const val MAX_HISTORY_MESSAGES = 40
     private const val MAX_SUMMARY_CHARS = 3000
-    private const val PLACEHOLDER_KEY = "MY_GROQ_API_KEY"
     private const val PLACEHOLDER_GEMINI_KEY = "MY_GEMINI_API_KEY"
 
     @Volatile
     private var baseDir: File? = null
 
     @Volatile
-    var apiBaseUrl: String = DEFAULT_API_BASE
+    var geminiApiBaseUrl: String = DEFAULT_GEMINI_API_BASE
 
     @Volatile
-    var geminiApiBaseUrl: String = DEFAULT_GEMINI_API_BASE
+    var apiBaseUrl: String = DEFAULT_GEMINI_API_BASE
+
+    private val keyModelCooldowns = java.util.concurrent.ConcurrentHashMap<String, Long>()
 
     private val moshi: Moshi = Moshi.Builder()
         .addLast(KotlinJsonAdapterFactory())
@@ -152,6 +146,8 @@ object GroqAgentManager {
         val apiKeyMasked: String,
         val geminiKeyConfigured: Boolean,
         val geminiKeyMasked: String,
+        val geminiKeyCount: Int = 0,
+        val geminiKeysMasked: List<String> = emptyList(),
         val tmpDir: String,
         val historyFile: String,
         val promptLogFile: String,
@@ -291,7 +287,9 @@ object GroqAgentManager {
         val historyFile: String,
         val messageCount: Int,
         val error: String? = null,
-        val provider: String = "groq"
+        val provider: String = "gemini",
+        val activeKeyIndex: Int = 0,
+        val totalKeys: Int = 0
     )
 
     fun init(cacheDir: File) {
@@ -327,42 +325,66 @@ object GroqAgentManager {
 
     fun maskKey(key: String?): String {
         val clean = key?.trim().orEmpty()
-        if (clean.isEmpty() || clean == PLACEHOLDER_KEY || clean == PLACEHOLDER_GEMINI_KEY) return "(not set)"
+        if (clean.isEmpty() || clean == PLACEHOLDER_GEMINI_KEY) return "(not set)"
         return if (clean.length <= 8) "****" else "${clean.take(6)}********"
     }
 
-    fun resolveApiKey(overrideKey: String? = null): String {
-        val direct = overrideKey?.trim().orEmpty()
-        if (direct.isNotEmpty() && direct != PLACEHOLDER_KEY) return direct
-        // Read BuildConfig.GROQ_API_KEY via reflection so CI builds never break if .env/.env.example lacks it
-        val fromBuild = try {
-            val field = Class.forName("com.example.BuildConfig").getField("GROQ_API_KEY")
-            (field.get(null) as? String)?.trim().orEmpty()
-        } catch (_: Throwable) {
-            ""
+    fun fingerprintKey(key: String): String {
+        return try {
+            val md = java.security.MessageDigest.getInstance("SHA-256")
+            val digest = md.digest(key.trim().toByteArray(Charsets.UTF_8))
+            digest.take(5).joinToString("") { "%02x".format(it) }
+        } catch (_: Exception) {
+            key.hashCode().toUInt().toString(16).take(10)
         }
-        if (fromBuild.isNotEmpty() && fromBuild != PLACEHOLDER_KEY) return fromBuild
-        val fromEnv = System.getenv("GROQ_API_KEY")?.trim().orEmpty()
-        if (fromEnv.isNotEmpty() && fromEnv != PLACEHOLDER_KEY) return fromEnv
-        return ""
     }
 
-    fun resolveGeminiApiKey(overrideKey: String? = null): String {
-        val direct = overrideKey?.trim().orEmpty()
-        if (direct.isNotEmpty() && direct != PLACEHOLDER_GEMINI_KEY) return direct
-        val fromEnv = System.getenv("GEMINI_API_KEY")?.trim().orEmpty()
-        if (fromEnv.isNotEmpty() && fromEnv != PLACEHOLDER_GEMINI_KEY) return fromEnv
-        return ""
+    fun parseApiKeys(raw: String?): List<String> {
+        if (raw.isNullOrBlank()) return emptyList()
+        val seen = linkedSetOf<String>()
+        raw.split(Regex("[,;\\s\\r\\n]+")).forEach { token ->
+            val k = token.trim().trim('"', '\'')
+            if (k.isNotEmpty() && k != PLACEHOLDER_GEMINI_KEY) {
+                seen.add(k)
+            }
+        }
+        return seen.toList()
     }
 
-    fun resolveProvider(requested: String?, model: String?, groqKey: String, geminiKey: String): String {
-        val req = requested?.trim()?.lowercase(Locale.US).orEmpty()
-        if (req == "gemini" || req == "google") return "gemini"
-        if (req == "groq") return "groq"
-        val m = model?.trim()?.lowercase(Locale.US).orEmpty()
-        if (m.startsWith("gemini-")) return "gemini"
-        if (m.isNotEmpty()) return "groq"
-        return if (geminiKey.isNotEmpty() && groqKey.isEmpty()) "gemini" else "groq"
+    fun resolveGeminiApiKeys(overrideKey: String? = null): List<String> {
+        val pool = linkedSetOf<String>()
+        pool.addAll(parseApiKeys(overrideKey))
+        pool.addAll(parseApiKeys(System.getenv("GEMINI_API_KEYS")))
+        pool.addAll(parseApiKeys(System.getenv("GEMINI_API_KEY")))
+        return pool.toList()
+    }
+
+    fun resolveApiKey(overrideKey: String? = null): String = resolveGeminiApiKeys(overrideKey).firstOrNull().orEmpty()
+
+    fun resolveGeminiApiKey(overrideKey: String? = null): String = resolveGeminiApiKeys(overrideKey).firstOrNull().orEmpty()
+
+    fun resolveProvider(requested: String?, model: String?, ignoredLegacy: String, geminiKey: String): String = "gemini"
+
+    fun clearCooldowns() {
+        keyModelCooldowns.clear()
+    }
+
+    private fun isKeyModelCooled(key: String, model: String, nowMs: Long = System.currentTimeMillis()): Boolean {
+        val fp = fingerprintKey(key)
+        val authUntil = keyModelCooldowns["gemini:$fp:__auth__"] ?: 0L
+        if (authUntil > nowMs) return true
+        val modelUntil = keyModelCooldowns["gemini:$fp:$model"] ?: 0L
+        return modelUntil > nowMs
+    }
+
+    private fun isKeyAuthCooled(key: String, nowMs: Long = System.currentTimeMillis()): Boolean {
+        val fp = fingerprintKey(key)
+        return (keyModelCooldowns["gemini:$fp:__auth__"] ?: 0L) > nowMs
+    }
+
+    private fun markCooldown(key: String, target: String, seconds: Long) {
+        val fp = fingerprintKey(key)
+        keyModelCooldowns["gemini:$fp:$target"] = System.currentTimeMillis() + (seconds.coerceAtLeast(5L) * 1000L)
     }
 
     fun getAllAllowedCommands(): Set<String> = TermuxCliScriptGenerator.extractAllTopLevelCommands()
@@ -528,22 +550,25 @@ object GroqAgentManager {
     ): String {
         val safe = sanitizeSession(session)
         val data = loadSession(safe)
-        val groqKey = resolveApiKey(overrideKey)
-        val geminiKey = resolveGeminiApiKey(overrideGeminiKey)
-        val effProvider = resolveProvider(provider, model, groqKey, geminiKey)
-        val effBase = if (effProvider == "gemini") geminiApiBaseUrl else apiBaseUrl
-        val effModel = model.ifBlank { if (effProvider == "gemini") DEFAULT_GEMINI_MODEL else DEFAULT_MODEL }
+        val keys = resolveGeminiApiKeys(
+            listOfNotNull(overrideGeminiKey, overrideKey).filter { it.isNotBlank() }.joinToString(",").ifBlank { null }
+        )
+        val primaryKey = keys.firstOrNull().orEmpty()
+        val effBase = geminiApiBaseUrl
+        val effModel = model.ifBlank { DEFAULT_GEMINI_MODEL }
         return statusAdapter.toJson(
             StatusPayload(
                 status = "ok",
-                provider = effProvider,
+                provider = "gemini",
                 session = safe,
                 model = effModel,
                 apiBase = effBase,
-                apiKeyConfigured = groqKey.isNotEmpty(),
-                apiKeyMasked = maskKey(groqKey),
-                geminiKeyConfigured = geminiKey.isNotEmpty(),
-                geminiKeyMasked = maskKey(geminiKey),
+                apiKeyConfigured = primaryKey.isNotEmpty(),
+                apiKeyMasked = maskKey(primaryKey),
+                geminiKeyConfigured = primaryKey.isNotEmpty(),
+                geminiKeyMasked = maskKey(primaryKey),
+                geminiKeyCount = keys.size,
+                geminiKeysMasked = keys.map { maskKey(it) },
                 tmpDir = getStorageDir().absolutePath,
                 historyFile = getHistoryFile(safe).absolutePath,
                 promptLogFile = getPromptLogFile(safe).absolutePath,
@@ -628,19 +653,12 @@ object GroqAgentManager {
         overrideGeminiKey: String? = null
     ): AgentReply = withContext(Dispatchers.IO) {
         val safeSession = sanitizeSession(session)
-        val groqKey = resolveApiKey(overrideKey)
-        val geminiKey = resolveGeminiApiKey(overrideGeminiKey)
-        val effProvider = resolveProvider(provider, model, groqKey, geminiKey)
-        val isGemini = effProvider == "gemini"
-        val effBase = if (isGemini) geminiApiBaseUrl else apiBaseUrl
-        val effModel = model.ifBlank { if (isGemini) DEFAULT_GEMINI_MODEL else DEFAULT_MODEL }
-        val apiKey = if (isGemini) geminiKey else groqKey
-        if (apiKey.isEmpty()) {
-            val hint = if (isGemini) {
-                "GEMINI_API_KEY not configured. Set it via 'tbrowser agent gemini-key <AIza...>' or X-Gemini-Api-Key header."
-            } else {
-                "GROQ_API_KEY not configured. Set it via 'tbrowser agent key <gsk_...>' or GROQ_API_KEY env var."
-            }
+        val keys = resolveGeminiApiKeys(
+            listOfNotNull(overrideGeminiKey, overrideKey).filter { it.isNotBlank() }.joinToString(",").ifBlank { null }
+        )
+        val effBase = geminiApiBaseUrl
+        val effModel = model.ifBlank { DEFAULT_GEMINI_MODEL }
+        if (keys.isEmpty()) {
             return@withContext AgentReply(
                 success = false,
                 session = safeSession,
@@ -649,8 +667,9 @@ object GroqAgentManager {
                 toolCalls = emptyList(),
                 historyFile = getHistoryFile(safeSession).absolutePath,
                 messageCount = loadSession(safeSession).messages.size,
-                error = hint,
-                provider = effProvider
+                error = "GEMINI_API_KEY not configured. Set one or more keys via 'tbrowser agent key <AIza...>' (or 'tbrowser agent key add <AIza...>') or X-Gemini-Api-Key header.",
+                provider = "gemini",
+                totalKeys = 0
             )
         }
 
@@ -685,19 +704,53 @@ object GroqAgentManager {
             )
         )
 
-        val providerLabel = if (isGemini) "Gemini" else "Groq"
         return@withContext try {
-            val modelsToTry = mutableListOf(effModel)
-            val triedModels = mutableSetOf<String>()
+            val candidateModels = linkedSetOf(effModel).apply {
+                addAll(GEMINI_FALLBACK_PRIORITY)
+            }.toList()
+            val triedPairs = mutableSetOf<String>()
             var activeModel = effModel
+            var activeKeyIndex = 0
             var lastError = ""
             var rawBody = ""
             var succeeded = false
+            var fetchedModels: List<String>? = null
 
-            var attempt = 0
-            while (attempt < modelsToTry.size && attempt < 3) {
-                activeModel = modelsToTry[attempt]
-                triedModels.add(activeModel)
+            // Prefer healthy Gemini keys on the strongest model BEFORE downgrading to fallback models.
+            val attemptOrder = mutableListOf<Pair<Int, String>>()
+            val deferredOrder = mutableListOf<Pair<Int, String>>()
+            val nowMs = System.currentTimeMillis()
+            for (m in candidateModels) {
+                for (ki in keys.indices) {
+                    val k = keys[ki]
+                    if (isKeyAuthCooled(k, nowMs)) continue
+                    if (isKeyModelCooled(k, m, nowMs)) {
+                        deferredOrder.add(ki to m)
+                    } else {
+                        attemptOrder.add(ki to m)
+                    }
+                }
+            }
+            if (attemptOrder.isEmpty()) {
+                attemptOrder.addAll(deferredOrder)
+            }
+            if (attemptOrder.isEmpty()) {
+                // Every key was auth-cooled; try primary once so caller gets a fresh error
+                attemptOrder.add(0 to effModel)
+            }
+
+            val missingModels = mutableSetOf<String>()
+            var idx = 0
+            val maxAttempts = (keys.size * 4).coerceIn(4, 18)
+            while (idx < attemptOrder.size && triedPairs.size < maxAttempts) {
+                val (ki, mdl) = attemptOrder[idx++]
+                if (mdl in missingModels) continue
+                val apiKey = keys[ki]
+                val pairId = "${fingerprintKey(apiKey)}:$mdl"
+                if (!triedPairs.add(pairId)) continue
+                activeModel = mdl
+                activeKeyIndex = ki + 1
+
                 val bodyJson = chatReqAdapter.toJson(
                     GroqChatRequest(
                         model = activeModel,
@@ -726,44 +779,67 @@ object GroqAgentManager {
                             rawBody = resp.body?.string().orEmpty()
                         }
                         if (code in 200..299) break
-                        if (code == 429 && netTry < 2) {
-                            val waitMs = ((retryAfterHeader?.toDoubleOrNull()?.coerceIn(1.0, 15.0) ?: 2.5) * 1000.0).toLong()
-                            kotlinx.coroutines.delay(waitMs + (150L..600L).random())
-                            continue
+                        if (code == 429) {
+                            val isQuota = rawBody.contains("quota", ignoreCase = true) ||
+                                rawBody.contains("RESOURCE_EXHAUSTED", ignoreCase = true) ||
+                                rawBody.contains("limit: 0", ignoreCase = true) ||
+                                rawBody.contains("exceeded your current", ignoreCase = true) ||
+                                rawBody.contains("PerDay", ignoreCase = true)
+                            if (!isQuota && keys.size == 1 && netTry < 1 && (retryAfterHeader?.toDoubleOrNull() ?: 99.0) <= 2.5) {
+                                val waitMs = ((retryAfterHeader?.toDoubleOrNull()?.coerceIn(0.4, 2.0) ?: 1.2) * 1000.0).toLong()
+                                kotlinx.coroutines.delay(waitMs + (100L..350L).random())
+                                continue
+                            }
+                            markCooldown(apiKey, activeModel, if (isQuota) 300L else 60L)
+                            break
                         }
-                        if (code in listOf(408, 500, 502, 503, 504) && netTry < 2) {
-                            kotlinx.coroutines.delay(1200L * (netTry + 1) + (150L..500L).random())
+                        if (code == 401 || code == 403) {
+                            markCooldown(apiKey, "__auth__", 600L)
+                            break
+                        }
+                        if (code in listOf(408, 500, 502, 503, 504) && netTry < 1) {
+                            kotlinx.coroutines.delay(700L + (100L..300L).random())
                             continue
                         }
                         break
                     } catch (e: java.io.IOException) {
                         ioErr = e
-                        if (netTry < 3) {
-                            kotlinx.coroutines.delay(1000L * (netTry + 1) + (150L..550L).random())
+                        if (netTry < 2) {
+                            kotlinx.coroutines.delay(600L * (netTry + 1) + (100L..350L).random())
                             continue
                         }
                     }
                 }
                 if (ioErr != null) {
-                    lastError = "$providerLabel connection error after retries: ${ioErr.message ?: ioErr.javaClass.simpleName}"
+                    lastError = "Gemini connection error after retries: ${ioErr.message ?: ioErr.javaClass.simpleName}"
                     break
                 }
                 if (code in 200..299) {
                     succeeded = true
                     break
                 }
-                lastError = "$providerLabel HTTP $code: ${rawBody.take(300)}"
+                lastError = "Gemini HTTP $code (key #${ki + 1}/${keys.size}, model $activeModel): ${rawBody.take(300)}"
                 val isModelMissing = code == 404 || rawBody.contains("model_not_found")
+                val isAuthErr = code == 401 || code == 403
                 val isOverloaded = code in listOf(429, 500, 502, 503, 504) || rawBody.contains("UNAVAILABLE") || rawBody.contains("high demand", ignoreCase = true)
-                if ((isModelMissing || isOverloaded) && modelsToTry.size < 3) {
-                    val priority = if (isGemini) GEMINI_FALLBACK_PRIORITY else MODEL_FALLBACK_PRIORITY
-                    val fallback = pickFallbackModel(fetchAvailableModels(effBase, apiKey), triedModels, effProvider)
-                        ?: if (isOverloaded) priority.firstOrNull { it !in triedModels } else null
-                    if (fallback != null && fallback !in triedModels) {
-                        modelsToTry.add(fallback)
-                        attempt++
-                        continue
+                if (isModelMissing) {
+                    missingModels.add(activeModel)
+                    if (fetchedModels == null) {
+                        fetchedModels = fetchAvailableModels(effBase, apiKey)
                     }
+                    val extra = pickFallbackModel(fetchedModels, missingModels, "gemini")
+                    if (extra != null && attemptOrder.none { it.second == extra }) {
+                        for (k2 in keys.indices) {
+                            attemptOrder.add(idx, k2 to extra)
+                        }
+                    }
+                    continue
+                }
+                if (isAuthErr || isOverloaded) {
+                    if (code in listOf(500, 502, 503, 504)) {
+                        markCooldown(apiKey, activeModel, 30L)
+                    }
+                    continue
                 }
                 break
             }
@@ -778,7 +854,9 @@ object GroqAgentManager {
                     historyFile = getHistoryFile(safeSession).absolutePath,
                     messageCount = sessionData.messages.size,
                     error = lastError,
-                    provider = effProvider
+                    provider = "gemini",
+                    activeKeyIndex = activeKeyIndex,
+                    totalKeys = keys.size
                 )
             }
 
@@ -820,7 +898,9 @@ object GroqAgentManager {
                 toolCalls = toolCallsOut,
                 historyFile = getHistoryFile(safeSession).absolutePath,
                 messageCount = saved.messages.size,
-                provider = effProvider
+                provider = "gemini",
+                activeKeyIndex = activeKeyIndex,
+                totalKeys = keys.size
             )
         } catch (e: Exception) {
             AgentReply(
@@ -831,8 +911,9 @@ object GroqAgentManager {
                 toolCalls = emptyList(),
                 historyFile = getHistoryFile(safeSession).absolutePath,
                 messageCount = sessionData.messages.size,
-                error = "$providerLabel request failed: ${e.message ?: "unknown error"}",
-                provider = effProvider
+                error = "Gemini request failed: ${e.message ?: "unknown error"}",
+                provider = "gemini",
+                totalKeys = keys.size
             )
         }
     }
@@ -863,8 +944,7 @@ object GroqAgentManager {
             id !in triedModels && NON_CHAT_MODEL_HINTS.none { hint -> low.contains(hint) }
         }
         if (chatModels.isEmpty()) return null
-        val priority = if (provider == "gemini") GEMINI_FALLBACK_PRIORITY else MODEL_FALLBACK_PRIORITY
-        for (preferred in priority) {
+        for (preferred in GEMINI_FALLBACK_PRIORITY) {
             if (preferred !in triedModels && preferred in chatModels) return preferred
         }
         return chatModels.first()
