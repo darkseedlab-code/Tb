@@ -283,9 +283,10 @@ usage() {
     echo "  source | text | screenshot [file] Extract HTML, text or PNG screenshot"
     echo "  desktop <on|off> | adblock [on|off] | fastmode [on|off] | bypass | hud [on|off]"
     echo "  logs | logs-clear | test | commands [filter]"
-    echo "  update [--check|--force|--cli-only] Full 1-command App APK (gh/GitHub) + Termux + Kali update!"
+    echo "  update [--check|--force|--cli-only|--pkg|--full-apk] Full APK OTA or lightweight pkg mode!"
     echo "  update-config <auto|repo|user/repo|url|show|clear> [token] Save repo once (auto-uses gh login!)"
     echo ""
+${TermuxCliPkgCommands.generatePkgUsageBlock()}
     echo "[2] JavaScript, Async Promises & Browser-Context Fetch:"
     echo "  eval <script> | js <script>       Execute JavaScript in active page"
     echo "  async-eval <script> [timeout_ms]  Await Promises / async fetch() in browser!"
@@ -347,6 +348,7 @@ usage() {
 ${TermuxCliUltraCommands.generateUltraUsageBlock()}${TermuxCliAgentCommands.generateAgentUsageBlock()}${TermuxCliRootAgent.generateRootAgentUsageBlock()}    echo "============================================================"
 }
 ${TermuxCliRootAgent.generateRootAgentHelperBlock()}
+${TermuxCliPkgCommands.generatePkgHelpers()}
 cmd="${d}1"
 shift 2>/dev/null || true
 
@@ -502,17 +504,28 @@ TBCONF
         [ -n "${d}apk_url_val" ] && echo "    Direct APK  : ${d}apk_url_val"
         echo "    Now whenever GitHub Actions finishes building, simply run: tbrowser update"
         ;;
+    pkg)
+        _tb_pkg_main "${d}@"
+        ;;
+    update-mode)
+        _tb_pkg_main mode "${d}@"
+        ;;
     update|upgrade|sync)
         conf_file="${d}{TBROWSER_UPDATE_CONF:-${d}{HOME:-/tmp}/.tbrowser_update.conf}"
         [ -f "${d}conf_file" ] && . "${d}conf_file"
+        _tb_pkg_load_conf
         upd_check="false"
         upd_force="false"
         upd_cli_only="false"
+        upd_pkg_mode="false"
+        upd_force_full_apk="false"
         while [ ${d}# -gt 0 ]; do
             case "${d}1" in
                 --check|-c) upd_check="true"; shift ;;
                 --force|-f) upd_force="true"; shift ;;
                 --cli-only|--cli) upd_cli_only="true"; shift ;;
+                --pkg|--public|--lite) upd_pkg_mode="true"; shift ;;
+                --full-apk|--ota) upd_force_full_apk="true"; shift ;;
                 --apk)
                     if [[ "${d}2" == http*://*.apk* ]]; then
                         TBROWSER_APK_URL="${d}2"
@@ -525,6 +538,21 @@ TBCONF
                 *) shift ;;
             esac
         done
+
+        # Public Package Mode coexistence:
+        # Runs lightweight gzipped pkg upgrade when '--pkg' is passed OR mode is 'public' (unless '--full-apk').
+        # When mode is 'both' (default) or 'ota', the existing full APK OTA system runs 100% unchanged!
+        if [ "${d}upd_pkg_mode" = "true" ] || { [ "${d}TBROWSER_PKG_MODE" = "public" ] && [ "${d}upd_force_full_apk" != "true" ] && [ "${d}upd_cli_only" != "true" ]; }; then
+            _pkg_args=()
+            [ "${d}upd_check" = "true" ] && _pkg_args+=(--dry-run)
+            [ "${d}upd_force" = "true" ] && _pkg_args+=(--force)
+            _tb_pkg_upgrade "${d}{_pkg_args[@]}"
+            _pkg_rc=${d}?
+            if [ "${d}upd_force_full_apk" != "true" ]; then
+                echo "[i] Public pkg mode active (full APK skipped to save data). For APK OTA run: tbrowser update --full-apk"
+            fi
+            exit ${d}_pkg_rc
+        fi
 
         # Detect logged-in Termux GitHub CLI ('gh') for zero-token private/public repo access
         gh_ok="false"

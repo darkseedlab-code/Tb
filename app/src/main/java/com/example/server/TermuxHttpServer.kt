@@ -165,6 +165,7 @@ class TermuxHttpServer(
             var geminiApiKeyHeader: String? = null
             var geminiApiKeysHeader: String? = null
             var agentProviderHeader: String? = null
+            var ifNoneMatchHeader: String? = null
             var headerLine: String?
             while (readHeaderLine(input).also { headerLine = it } != null) {
                 if (headerLine.isNullOrEmpty()) break
@@ -177,6 +178,8 @@ class TermuxHttpServer(
                     geminiApiKeysHeader = headerLine!!.substring(18).trim()
                 } else if (lower.startsWith("x-agent-provider:")) {
                     agentProviderHeader = headerLine!!.substring(17).trim()
+                } else if (lower.startsWith("if-none-match:")) {
+                    ifNoneMatchHeader = headerLine!!.substring(14).trim()
                 }
             }
 
@@ -863,6 +866,68 @@ class TermuxHttpServer(
                     responseSummary = "Served cli.sh v$CLI_VERSION"
                 }
 
+                path == "/pkg" || path == "/pkg/" || path == "/pkg/index.json" || path == "/pkg/${TermuxPkgGenerator.PUBLIC_INDEX_FILE}" || path == "/${TermuxPkgGenerator.PUBLIC_INDEX_FILE}" -> {
+                    val bundle = TermuxPkgGenerator.buildPublicBundle(port = currentPort)
+                    if (!ifNoneMatchHeader.isNullOrBlank() && ifNoneMatchHeader!!.trim() == bundle.indexEtag) {
+                        sendBytesResponse(
+                            output,
+                            304,
+                            "application/json; charset=utf-8",
+                            ByteArray(0),
+                            mapOf("ETag" to bundle.indexEtag, "Cache-Control" to "public, max-age=60")
+                        )
+                        responseStatusCode = 304
+                        responseSummary = "pkg index 304 Not Modified"
+                    } else {
+                        sendBytesResponse(
+                            output,
+                            200,
+                            "application/json; charset=utf-8",
+                            bundle.indexJson.toByteArray(Charsets.UTF_8),
+                            mapOf("ETag" to bundle.indexEtag, "Cache-Control" to "public, max-age=60")
+                        )
+                        responseSummary = "Served public-index.json (${bundle.cli.compressedSizeBytes} B cli gzip)"
+                    }
+                }
+
+                path == "/pkg/${TermuxPkgGenerator.CLI_PKG_FILE}" -> {
+                    val cli = TermuxPkgGenerator.buildCliPackage(port = currentPort)
+                    sendBytesResponse(
+                        output,
+                        200,
+                        "application/gzip",
+                        cli.gzipBytes,
+                        mapOf(
+                            "Content-Disposition" to "attachment; filename=\"${cli.fileName}\"",
+                            "X-Pkg-Sha256" to cli.sha256,
+                            "ETag" to "\"${cli.sha256.substring(0, 16)}\""
+                        )
+                    )
+                    responseSummary = "Served ${cli.fileName} (${cli.compressedSizeBytes} B)"
+                }
+
+                path == "/pkg/${TermuxPkgGenerator.DOCS_PKG_FILE}" -> {
+                    val docs = TermuxPkgGenerator.buildDocsPackage()
+                    sendBytesResponse(
+                        output,
+                        200,
+                        "application/gzip",
+                        docs.gzipBytes,
+                        mapOf(
+                            "Content-Disposition" to "attachment; filename=\"${docs.fileName}\"",
+                            "X-Pkg-Sha256" to docs.sha256,
+                            "ETag" to "\"${docs.sha256.substring(0, 16)}\""
+                        )
+                    )
+                    responseSummary = "Served ${docs.fileName} (${docs.compressedSizeBytes} B)"
+                }
+
+                path == "/pkg/install.sh" || path == "/pkg/${TermuxPkgGenerator.INSTALL_SCRIPT_FILE}" -> {
+                    val script = TermuxPkgGenerator.generatePublicInstallScript()
+                    sendStringResponse(output, 200, "text/x-shellscript; charset=utf-8", script)
+                    responseSummary = "Served public package installer"
+                }
+
                 path == "/test.sh" -> {
                     val script = TermuxCliScriptGenerator.generateTestScript(currentPort)
                     sendStringResponse(output, 200, "text/x-shellscript; charset=utf-8", script)
@@ -1297,6 +1362,7 @@ class TermuxHttpServer(
     private fun getStatusMessage(code: Int): String = when (code) {
         200 -> "OK"
         204 -> "No Content"
+        304 -> "Not Modified"
         400 -> "Bad Request"
         404 -> "Not Found"
         408 -> "Request Timeout"
@@ -1355,6 +1421,10 @@ class TermuxHttpServer(
             "/cookies/set", "/cookies/add", "/cookies/clear", "/headless/cookies/clear",
             "/desktop",
             "/cli.sh", "/install.sh", "/test.sh", "/python.py",
+            "/pkg", "/pkg/", "/pkg/index.json", "/pkg/${TermuxPkgGenerator.PUBLIC_INDEX_FILE}", "/${TermuxPkgGenerator.PUBLIC_INDEX_FILE}",
+            "/pkg/${TermuxPkgGenerator.CLI_PKG_FILE}",
+            "/pkg/${TermuxPkgGenerator.DOCS_PKG_FILE}",
+            "/pkg/install.sh", "/pkg/${TermuxPkgGenerator.INSTALL_SCRIPT_FILE}",
             "/bughunt", "/bughunt.txt", "/bughunt.json",
             "/structure", "/structure.txt", "/structure.json",
             "/headless/structure", "/headless/structure.txt", "/headless/structure.json"

@@ -90,7 +90,7 @@ object GroqAgentManager {
         "nh-service", "kali-service", "nh-kex", "kali-kex", "nh-ssh", "kali-ssh",
         "nh-mount", "kali-mount", "nh-umount", "kali-umount",
         "nh-boot", "kali-boot", "nh-repos", "kali-repos",
-        "clearcookies", "update", "upgrade", "sync", "update-config", "ota-config"
+        "clearcookies", "update", "upgrade", "sync", "update-config", "ota-config", "pkg", "update-mode"
     )
 
     private val PRIVILEGED_ACTIONS = mapOf(

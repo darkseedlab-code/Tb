@@ -1,0 +1,85 @@
+name: Publish Public Lightweight Package (public-pkg)
+
+on:
+  push:
+    branches:
+      - main
+      - master
+    paths:
+      - 'app/src/main/java/com/example/server/TermuxCli*.kt'
+      - 'app/src/main/java/com/example/server/TermuxPkgGenerator.kt'
+      - '.github/workflows/publish-pkg.yml'
+  workflow_dispatch: # Allows manual trigger anytime
+
+permissions:
+  contents: write
+
+jobs:
+  publish-pkg:
+    name: Build & Publish Lightweight Public Packages (~60-95 KB)
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Prepare minimal .env
+        run: |
+          if [ ! -f ".env" ]; then
+            if [ -f ".env.example" ]; then
+              cp .env.example .env
+            else
+              touch .env
+            fi
+          fi
+
+      - name: Make gradlew Executable
+        run: chmod +x gradlew
+
+      - name: Export Public Package Bundle (No Full APK Build!)
+        env:
+          TBROWSER_EXPORT_PKG_DIR: build-public-pkg
+          TBROWSER_EXPORT_REPO: ${{ github.repository }}
+          TBROWSER_EXPORT_COMMIT: ${{ github.sha }}
+        run: |
+          ./gradlew :app:testDebugUnitTest \
+            --tests "com.example.PublicPkgVerificationTest.exportPublicPackageBundle" \
+            --no-daemon --console=plain
+          ls -lh build-public-pkg/
+          cat build-public-pkg/public-index.json
+
+      - name: Publish to Separate Public Release Tag (public-pkg)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="public-pkg"
+          CLI_VER=$(sed -n 's/.*CLI_VERSION = "\([^"]*\)".*/\1/p' app/src/main/java/com/example/server/TermuxCliScriptGenerator.kt | head -n 1)
+          CLI_SIZE=$(wc -c < build-public-pkg/tbrowser-cli.sh.gz | tr -d ' ')
+          NOTES="Lightweight Public Package Release v${CLI_VER:-latest} (commit ${GITHUB_SHA::7}) — only ${CLI_SIZE} bytes gzipped (~99.7% less data than full APK!).\n\nUpgrade existing Termux CLI:\n  tbrowser pkg all\n\nTest safely (no changes):\n  tbrowser pkg test\n\nFresh zero-login install:\n  curl -fsSL https://github.com/${GITHUB_REPOSITORY}/releases/download/public-pkg/install-public.sh | bash"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" \
+              build-public-pkg/public-index.json \
+              build-public-pkg/tbrowser-cli.sh.gz \
+              build-public-pkg/tbrowser-docs.json.gz \
+              build-public-pkg/install-public.sh \
+              --clobber
+            gh release edit "$TAG" --notes "$NOTES" --target "$GITHUB_SHA"
+          else
+            gh release create "$TAG" \
+              build-public-pkg/public-index.json \
+              build-public-pkg/tbrowser-cli.sh.gz \
+              build-public-pkg/tbrowser-docs.json.gz \
+              build-public-pkg/install-public.sh \
+              --title "tbrowser Public Lightweight Packages (Low-Data)" \
+              --notes "$NOTES" \
+              --target "$GITHUB_SHA"
+          fi
