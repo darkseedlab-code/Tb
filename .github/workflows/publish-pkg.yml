@@ -47,11 +47,11 @@ jobs:
 
       - name: Export Public Package Bundle (No Full APK Build!)
         env:
-          TBROWSER_EXPORT_PKG_DIR: build-public-pkg
+          TBROWSER_EXPORT_PKG_DIR: ${{ github.workspace }}/build-public-pkg
           TBROWSER_EXPORT_REPO: ${{ github.repository }}
           TBROWSER_EXPORT_COMMIT: ${{ github.sha }}
         run: |
-          ./gradlew :app:testDebugUnitTest \
+          ./gradlew :app:testDebugUnitTest --rerun \
             --tests "com.example.PublicPkgVerificationTest.exportPublicPackageBundle" \
             --no-daemon --console=plain
           ls -lh build-public-pkg/
@@ -64,7 +64,19 @@ jobs:
           TAG="public-pkg"
           CLI_VER=$(sed -n 's/.*CLI_VERSION = "\([^"]*\)".*/\1/p' app/src/main/java/com/example/server/TermuxCliScriptGenerator.kt | head -n 1)
           CLI_SIZE=$(wc -c < build-public-pkg/tbrowser-cli.sh.gz | tr -d ' ')
-          NOTES="Lightweight Public Package Release v${CLI_VER:-latest} (commit ${GITHUB_SHA::7}) — only ${CLI_SIZE} bytes gzipped (~99.7% less data than full APK!).\n\nUpgrade existing Termux CLI:\n  tbrowser pkg all\n\nTest safely (no changes):\n  tbrowser pkg test\n\nFresh zero-login install:\n  curl -fsSL https://github.com/${GITHUB_REPOSITORY}/releases/download/public-pkg/install-public.sh | bash"
+          NOTES="$(cat <<EOF
+          Lightweight Public Package Release v${CLI_VER:-latest} (commit ${GITHUB_SHA::7}) — only ${CLI_SIZE} bytes gzipped (~99.7% less data than full APK!).
+
+          Upgrade existing Termux CLI:
+            tbrowser pkg all
+
+          Test safely (no changes):
+            tbrowser pkg test
+
+          Fresh zero-login install:
+            curl -fsSL https://github.com/${GITHUB_REPOSITORY}/releases/download/public-pkg/install-public.sh | bash
+          EOF
+          )"
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" \
               build-public-pkg/public-index.json \
