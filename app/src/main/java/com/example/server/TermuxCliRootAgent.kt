@@ -9,9 +9,10 @@ package com.example.server
  *   Bright Red for root commands (and escalated su/sudo/doas/magisk su inside run_shell).
  * - Mandatory interactive [y/N/q] confirmation before EVERY root command, even with --yes-all.
  * - Brick-protection guardrails block catastrophic commands unconditionally.
- * - 10 OpenCode tools: run_shell, run_root, read_file, write_file, edit_file (diff), list_dir,
- *   search_files, glob_files, fetch_url, undo_last_edit (automatic checkpoint backups!).
- * - Interactive REPL mode when launched with no prompt (`tbrowser -r` or `--repl`) with /commands.
+ * - 14 OpenCode tools: run_shell, run_root, read_file, write_file, edit_file (diff), multi_edit,
+ *   list_dir, search_files, glob_files, fetch_url, undo_last_edit, todo_plan, git_ops, verify_project.
+ * - Interactive REPL mode when launched with no prompt (`tbrowser -r` or `--repl`) with /commands
+ *   (/plan, /diff, /pin, /unpin, /context, /export, /retry, /keys, /inspect, /undo, /model, /cd).
  * - Auto project context (AGENTS.md/CLAUDE.md/.opencode.md + git status), loop-guard,
  *   multi-Gemini API key auto-rotation + model fallback, token/latency metrics, chmod 600 /tmp history.
  */
@@ -22,8 +23,8 @@ object TermuxCliRootAgent {
     echo "  -r -a \"<prompt>\" [opts]           OpenCode-style shell/file/root AI agent (NO :8765 server!)"
     echo "  -r | --root-agent | -ra           No prompt -> interactive OpenCode REPL (/help /undo /model /cd)"
     echo "      Colors: White=AI thinking/output | Green=normal commands | Red=ROOT commands (y/n!)"
-    echo "      Tools : run_shell, run_root, read_file, write_file, edit_file (diff), list_dir,"
-    echo "              search_files, glob_files, fetch_url, undo_last_edit (auto checkpoints!)"
+    echo "      Tools : run_shell, run_root, read_file, write_file, edit_file, multi_edit, list_dir,"
+    echo "              search_files, glob_files, fetch_url, undo_last_edit, todo_plan, git_ops, verify_project"
     echo "      --yes-all | --allow-root      Auto-run non-root AND root commands (red display + brick-guard!)"
     echo "      --yes | -y                    Auto-run non-root only; ROOT still asks [y/N/q] EVERY time"
     echo "      --model <model_id>            Model override (default: gemini-4-hydrogen)"
@@ -319,11 +320,15 @@ SYSTEM_PROMPT = (
     "- read_file: Read text file with line numbers (supports start_line, end_line).\n"
     "- write_file: Create or overwrite file (automatic checkpoint saved for undo_last_edit).\n"
     "- edit_file: Surgical exact-match replacement with colored unified diff (auto checkpoint saved).\n"
+    "- multi_edit: Atomic multiple exact-match replacements in ONE file (all-or-nothing, single undo checkpoint).\n"
     "- list_dir: List directory entries with types and sizes.\n"
     "- search_files: Recursive regex/text search (skips binary/build dirs).\n"
     "- glob_files: Find files by wildcard glob pattern (e.g. '**/*.kt', '*.py').\n"
     "- fetch_url: Lightweight HTTP GET/HEAD reader for docs/APIs (port 8765 blocked).\n"
-    "- undo_last_edit: Restore the most recent file write/edit checkpoint.\n"
+    "- undo_last_edit: Restore the most recent file write/edit/multi_edit checkpoint.\n"
+    "- todo_plan: Manage a persistent multi-step task checklist (set/update/show/clear) shown to user.\n"
+    "- git_ops: Safe git inspection & non-destructive checkpoint (status/diff/log/branch/checkpoint/restore_file).\n"
+    "- verify_project: Fast project syntax/health verifier (.py/.sh/.json/.xml + optional safe test check).\n"
     "CRITICAL ENGINEERING & THINKING PROTOCOL (MANDATORY ON EVERY STEP):\n"
     "1. THINK BEFORE EVERY ACTION: Always begin EVERY step with a short <think>...</think> block (2-5 concise lines) covering:\n"
     "   - Goal: What the user ACTUALLY asked for (exact feature/target — never swap it for an unrelated toy/menu script!).\n"
@@ -480,10 +485,94 @@ TOOLS = [
         "type": "function",
         "function": {
             "name": "undo_last_edit",
-            "description": "Revert the most recent write_file or edit_file checkpoint saved in this session.",
+            "description": "Revert the most recent write_file, edit_file, or multi_edit checkpoint saved in this session.",
             "parameters": {
                 "type": "object",
                 "properties": {},
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "multi_edit",
+            "description": "Apply multiple atomic exact-match search-and-replace edits in ONE file (all-or-nothing validation, single undo checkpoint, unified diff).",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string", "description": "File path relative to cwd or absolute."},
+                    "edits": {
+                        "type": "array",
+                        "description": "Ordered list of exact-match replacements to apply atomically.",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "old_text": {"type": "string", "description": "Exact existing text to replace (must match uniquely)."},
+                                "new_text": {"type": "string", "description": "Replacement text."},
+                            },
+                            "required": ["old_text", "new_text"],
+                        },
+                    },
+                },
+                "required": ["path", "edits"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "todo_plan",
+            "description": "Manage a persistent per-session task checklist for multi-step work so progress survives compaction.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "action": {"type": "string", "description": "One of: set, update, show, clear."},
+                    "steps": {
+                        "type": "array",
+                        "description": "For action=set: ordered list of steps with title and status (pending|in_progress|done|blocked).",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "title": {"type": "string"},
+                                "status": {"type": "string"},
+                            },
+                            "required": ["title"],
+                        },
+                    },
+                    "step_id": {"type": "integer", "description": "For action=update: 1-based step number."},
+                    "status": {"type": "string", "description": "For action=update: pending, in_progress, done, or blocked."},
+                },
+                "required": ["action"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "git_ops",
+            "description": "Safe non-destructive git operations: status, diff, log, branch, checkpoint (stash create snapshot without touching working tree), restore_file.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "action": {"type": "string", "description": "One of: status, diff, log, branch, checkpoint, restore_file."},
+                    "path": {"type": "string", "description": "Optional file path for diff or required file path for restore_file."},
+                    "limit": {"type": "integer", "description": "Optional commit count for log (default 10, max 30)."},
+                },
+                "required": ["action"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "verify_project",
+            "description": "Run fast syntax & health verification across project files (.py, .sh, .bash, .json, .xml) and optionally detect/run safe check tools.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string", "description": "Optional directory or file to verify (default: cwd)."},
+                    "max_files": {"type": "integer", "description": "Max files to scan (default 60, max 150)."},
+                },
             },
         },
     },
@@ -611,10 +700,23 @@ def load_history(path, session, reset):
                 data.setdefault("session", session)
                 data.setdefault("messages", [])
                 data.setdefault("summary", "")
+                data.setdefault("pins", [])
+                data.setdefault("plan", [])
+                data.setdefault("git_checkpoints", [])
+                data.setdefault("last_prompt", "")
                 return data
         except Exception:
             pass
-    return {"session": session, "messages": [], "summary": "", "updated_at": now_iso()}
+    return {
+        "session": session,
+        "messages": [],
+        "summary": "",
+        "pins": [],
+        "plan": [],
+        "git_checkpoints": [],
+        "last_prompt": "",
+        "updated_at": now_iso(),
+    }
 
 def save_history(path, data):
     msgs = data.get("messages", [])
@@ -746,7 +848,7 @@ def print_header(provider, model, cwd, uid, session, hist_path, auto_yes, auto_r
     print(dim("│ ") + dim("provider: ") + white("gemini") + dim("  model: ") + white(model) + dim("  keys: ") + cyan(rot_lbl))
     print(dim("│ ") + dim("cwd: ") + white(cwd) + dim("  uid: ") + (red_bold(str(uid)) if uid == 0 else green(str(uid))) + dim("  mode: ") + white(mode))
     print(dim("│ ") + dim("session: ") + white(session) + dim("  memory: ") + dim(hist_path))
-    print(dim("│ ") + dim("tools: ") + cyan("10 OpenCode tools") + dim(" | ") + white("AI") + dim(" / ") + green("shell") + dim(" / ") + red_bold("root") + dim(" | ") + cyan("think: " + ("ON" if show_thinking else "OFF")))
+    print(dim("│ ") + dim("tools: ") + cyan("14 OpenCode tools") + dim(" | ") + white("AI") + dim(" / ") + green("shell") + dim(" / ") + red_bold("root") + dim(" | ") + cyan("think: " + ("ON" if show_thinking else "OFF")))
     if "lite" in (model or "").lower():
         print(dim("│ ") + yellow("tip: ") + dim("lite model active — use '--model gemini-4-hydrogen' for deeper coding"))
     print(dim("╰──────────────────────────────────────────────────────────────╯"))
@@ -1412,6 +1514,302 @@ def tool_edit_file(cwd, args, tmp_dir, session):
     except PermissionError:
         return False, f"Permission denied writing {path}", None
     return True, f"Updated {path} (1 replacement, checkpoint saved).", (src, updated, path)
+
+def tool_multi_edit(cwd, args, tmp_dir, session):
+    path = resolve_path(cwd, args.get("path", ""))
+    edits = args.get("edits")
+    if not isinstance(edits, list) or not edits:
+        return False, "Missing or empty 'edits' array.", None
+    if len(edits) > 25:
+        return False, "Too many edits in one call (max 25).", None
+    if not os.path.exists(path):
+        return False, f"File not found: {path}", None
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as f:
+            src = f.read()
+    except PermissionError:
+        return False, f"Permission denied reading {path}", None
+    updated = src
+    for idx, item in enumerate(edits, start=1):
+        if not isinstance(item, dict):
+            return False, f"Edit #{idx} must be an object with old_text and new_text.", None
+        old_text = str(item.get("old_text") or "")
+        new_text = str(item.get("new_text") or "")
+        if not old_text:
+            return False, f"Edit #{idx} is missing 'old_text'. No changes applied.", None
+        cnt = updated.count(old_text)
+        if cnt == 0:
+            first_old = next((ln.strip() for ln in old_text.splitlines() if ln.strip()), "")
+            hint = ""
+            if first_old:
+                src_lines = [ln.strip() for ln in updated.splitlines() if ln.strip()]
+                near = difflib.get_close_matches(first_old, src_lines, n=1, cutoff=0.45)
+                if near:
+                    hint = f" Closest line: '{near[0][:100]}'."
+            return False, f"Atomic reject: edit #{idx} old_text not found in {path}.{hint} No changes applied.", None
+        if cnt > 1:
+            return False, f"Atomic reject: edit #{idx} matched {cnt} times in {path}; add more context. No changes applied.", None
+        updated = updated.replace(old_text, new_text, 1)
+    save_backup_checkpoint(tmp_dir, session, path)
+    try:
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(updated)
+    except PermissionError:
+        return False, f"Permission denied writing {path}", None
+    return True, f"Applied {len(edits)} atomic edits to {path} (1 checkpoint saved).", (src, updated, path)
+
+PLAN_STATUS_VALID = {"pending", "in_progress", "done", "blocked"}
+
+def format_todo_plan(plan):
+    if not isinstance(plan, list) or not plan:
+        return "(no active plan steps)"
+    icons = {"done": "[✓]", "in_progress": "[~]", "blocked": "[!]", "pending": "[ ]"}
+    done_cnt = sum(1 for it in plan if str(it.get("status", "pending")) == "done")
+    total = len(plan)
+    bar_w = 12
+    filled = int(round((done_cnt / float(total)) * bar_w)) if total > 0 else 0
+    bar = "#" * filled + "-" * (bar_w - filled)
+    lines = [f"Plan progress: [{bar}] {done_cnt}/{total} done"]
+    for idx, it in enumerate(plan, start=1):
+        st_lbl = str(it.get("status") or "pending")
+        title = str(it.get("title") or "").strip()
+        lines.append(f"  {idx}. {icons.get(st_lbl, '[ ]')} {title} ({st_lbl})")
+    return "\n".join(lines)
+
+def tool_todo_plan(st, args):
+    action = str(args.get("action") or "show").strip().lower()
+    if action == "set":
+        raw_steps = args.get("steps")
+        if not isinstance(raw_steps, list) or not raw_steps:
+            return False, "todo_plan action=set requires a non-empty 'steps' array."
+        new_plan = []
+        for idx, it in enumerate(raw_steps[:20], start=1):
+            if isinstance(it, str):
+                title = it.strip()
+                st_lbl = "pending"
+            elif isinstance(it, dict):
+                title = str(it.get("title") or "").strip()
+                st_lbl = str(it.get("status") or "pending").strip().lower()
+            else:
+                continue
+            if not title:
+                continue
+            if st_lbl not in PLAN_STATUS_VALID:
+                st_lbl = "pending"
+            new_plan.append({"id": idx, "title": title[:160], "status": st_lbl})
+        if not new_plan:
+            return False, "No valid plan steps provided."
+        st.data["plan"] = new_plan
+        save_history(st.hist_path, st.data)
+        return True, format_todo_plan(new_plan)
+    if action == "update":
+        plan = list(st.data.get("plan") or [])
+        if not plan:
+            return False, "Plan is empty — call todo_plan action=set first."
+        try:
+            sid = int(args.get("step_id") or 0)
+        except (ValueError, TypeError):
+            sid = 0
+        st_lbl = str(args.get("status") or "").strip().lower()
+        if sid < 1 or sid > len(plan):
+            return False, f"Invalid step_id={sid} (valid: 1..{len(plan)})."
+        if st_lbl not in PLAN_STATUS_VALID:
+            return False, f"Invalid status='{st_lbl}' (use: pending, in_progress, done, blocked)."
+        plan[sid - 1]["status"] = st_lbl
+        st.data["plan"] = plan
+        save_history(st.hist_path, st.data)
+        return True, format_todo_plan(plan)
+    if action == "clear":
+        st.data["plan"] = []
+        save_history(st.hist_path, st.data)
+        return True, "Cleared active task plan."
+    return True, format_todo_plan(st.data.get("plan") or [])
+
+def _git_run(cwd, git_args, timeout=12):
+    r = subprocess.run(["git"] + git_args, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=timeout)
+    return r.returncode, (r.stdout or "").strip(), (r.stderr or "").strip()
+
+def tool_git_ops(st, cwd, args, tmp_dir, session):
+    if not shutil.which("git"):
+        return False, "git is not installed on this device.", "no git"
+    action = str(args.get("action") or "status").strip().lower()
+    allowed = {"status", "diff", "log", "branch", "checkpoint", "restore_file"}
+    if action not in allowed:
+        return False, f"Blocked/unsupported git_ops action '{action}'. Allowed: status, diff, log, branch, checkpoint, restore_file.", "blocked"
+    rc_top, top_out, _ = _git_run(cwd, ["rev-parse", "--show-toplevel"])
+    if rc_top != 0 or not top_out:
+        return False, f"Not inside a git repository: {cwd}", "no repo"
+    rel_path = str(args.get("path") or "").strip()
+    if rel_path.startswith("-"):
+        return False, "Invalid path starting with '-' (flag injection blocked).", "blocked"
+    if rel_path:
+        abs_check = resolve_path(cwd, rel_path)
+        top_abs = os.path.realpath(top_out)
+        if not (os.path.realpath(abs_check) == top_abs or os.path.realpath(abs_check).startswith(top_abs + os.sep)):
+            return False, f"Path escapes git repository: {rel_path}", "blocked"
+        rel_path = os.path.relpath(abs_check, cwd)
+    try:
+        if action == "status":
+            rc, out, err = _git_run(cwd, ["status", "--short", "--branch"])
+            body = out or err or "(clean)"
+            return rc == 0, body[:MAX_TOOL_OUT_CHARS], f"status ({len(body.splitlines())} lines)"
+        if action == "branch":
+            rc, out, err = _git_run(cwd, ["branch", "-vv"])
+            body = out or err or "(no branches)"
+            return rc == 0, body[:MAX_TOOL_OUT_CHARS], "branches"
+        if action == "log":
+            try:
+                lim = max(1, min(int(args.get("limit") or 10), 30))
+            except (ValueError, TypeError):
+                lim = 10
+            rc, out, err = _git_run(cwd, ["log", f"-n{lim}", "--oneline", "--decorate"])
+            body = out or err or "(no commits yet)"
+            return rc == 0, body[:MAX_TOOL_OUT_CHARS], f"log (-n{lim})"
+        if action == "diff":
+            g_args = ["diff", "--stat=80", "--no-color"]
+            g_full = ["diff", "--no-color"]
+            if rel_path:
+                g_args.extend(["--", rel_path])
+                g_full.extend(["--", rel_path])
+            rc1, stat_out, err1 = _git_run(cwd, g_args)
+            rc2, full_out, err2 = _git_run(cwd, g_full)
+            if rc1 != 0 and rc2 != 0:
+                return False, err2 or err1 or "git diff failed", "diff err"
+            if not full_out:
+                return True, "(no unstaged changes)", "clean diff"
+            combined = ((stat_out + "\n\n") if stat_out else "") + full_out
+            if len(combined) > MAX_TOOL_OUT_CHARS:
+                combined = combined[:MAX_TOOL_OUT_CHARS] + "\n...[diff truncated]"
+            return True, combined, f"diff ({len(full_out.splitlines())} lines)"
+        if action == "checkpoint":
+            if st.no_exec:
+                return True, "PLAN_ONLY: git checkpoint skipped (--no-exec).", "skipped"
+            msg = f"tbrowser-checkpoint-{session}-{now_iso()}"
+            rc, sha, err = _git_run(cwd, ["stash", "create", msg])
+            if rc != 0:
+                return False, err or "git stash create failed", "err"
+            if not sha:
+                return True, "Working tree is clean (no uncommitted changes to snapshot).", "clean"
+            cps = list(st.data.get("git_checkpoints") or [])
+            cps.append({"sha": sha, "msg": msg, "ts": now_iso()})
+            st.data["git_checkpoints"] = cps[-15:]
+            save_history(st.hist_path, st.data)
+            return True, f"Created non-destructive snapshot commit {sha[:12]} ({msg}) — working tree untouched.", f"snap {sha[:10]}"
+        if action == "restore_file":
+            if not rel_path:
+                return False, "git_ops restore_file requires 'path'.", "missing path"
+            if st.no_exec:
+                return True, f"PLAN_ONLY: restore_file skipped for {rel_path}.", "skipped"
+            abs_p = resolve_path(cwd, rel_path)
+            if os.path.isfile(abs_p):
+                save_backup_checkpoint(tmp_dir, session, abs_p)
+            rc, _, err = _git_run(cwd, ["checkout", "--", rel_path])
+            if rc != 0:
+                return False, err or f"Failed to restore {rel_path}", "err"
+            return True, f"Restored {rel_path} from HEAD (previous version saved in undo stack).", f"restored {rel_path}"
+    except subprocess.TimeoutExpired:
+        return False, f"git {action} timed out.", "timeout"
+    except Exception as e:
+        return False, f"git {action} error: {e}", "err"
+    return False, "Unhandled git_ops action.", "err"
+
+def tool_verify_project(cwd, args):
+    target_raw = str(args.get("path") or ".").strip()
+    target = resolve_path(cwd, target_raw)
+    try:
+        max_files = max(1, min(int(args.get("max_files") or 60), 150))
+    except (ValueError, TypeError):
+        max_files = 60
+    if not os.path.exists(target):
+        return False, f"Path not found: {target}", "missing"
+    files_to_check = []
+    if os.path.isfile(target):
+        files_to_check.append(target)
+    else:
+        for root, dirs, fnames in os.walk(target):
+            dirs[:] = sorted(d for d in dirs if d not in SKIP_DIRS)
+            for fn in sorted(fnames):
+                ext = os.path.splitext(fn)[1].lower()
+                if ext in AUTO_VERIFY_EXTS:
+                    files_to_check.append(os.path.join(root, fn))
+                    if len(files_to_check) >= max_files:
+                        break
+            if len(files_to_check) >= max_files:
+                break
+    checked = 0
+    all_issues = []
+    for fp in files_to_check:
+        ext = os.path.splitext(fp)[1].lower()
+        try:
+            if os.path.getsize(fp) > MAX_INSPECT_FILE_BYTES:
+                continue
+            with open(fp, "r", encoding="utf-8", errors="replace") as f:
+                txt = f.read()
+        except Exception:
+            continue
+        checked += 1
+        for sev, cat, ip, ln, msg_i in _check_file_syntax(fp, ext, txt):
+            rel = os.path.relpath(ip, cwd) if ip.startswith(cwd) else ip
+            all_issues.append(f"[{sev}] {rel}:{ln} — {msg_i}")
+    # Also surface detected project type & suggested test runners (without running untrusted code)
+    hints = []
+    if os.path.isdir(target):
+        if os.path.isfile(os.path.join(target, "package.json")):
+            hints.append("Node project (package.json)")
+        if os.path.isfile(os.path.join(target, "pyproject.toml")) or os.path.isfile(os.path.join(target, "requirements.txt")):
+            hints.append("Python project")
+        if os.path.isfile(os.path.join(target, "build.gradle.kts")) or os.path.isfile(os.path.join(target, "build.gradle")):
+            hints.append("Gradle/Android project")
+        if os.path.isfile(os.path.join(target, "Cargo.toml")):
+            hints.append("Rust project (Cargo.toml)")
+    header = f"VERIFY_PROJECT: checked {checked} file(s) in {target}"
+    if hints:
+        header += f" | detected: {', '.join(hints)}"
+    if not all_issues:
+        return True, header + "\nSTATUS=PASS — 0 syntax errors found.", f"{checked} ok, 0 err"
+    out = header + f"\nSTATUS=FAIL — {len(all_issues)} issue(s):\n" + "\n".join(all_issues[:40])
+    if len(all_issues) > 40:
+        out += f"\n... (+{len(all_issues) - 40} more issues)"
+    return False, out, f"{checked} checked, {len(all_issues)} fail"
+
+def export_session_markdown(st, out_path_raw=""):
+    default_name = f"tbrowser_session_{st.session}_{datetime.datetime.now().strftime('%Y%m%d_%H%M%S')}.md"
+    out_path = resolve_path(st.cwd, out_path_raw) if out_path_raw else os.path.join(st.tmp_dir, default_name)
+    if os.path.isdir(out_path):
+        out_path = os.path.join(out_path, default_name)
+    lines = [
+        f"# OpenCode Root Agent Session: `{st.session}`",
+        f"- Exported: `{now_iso()}`",
+        f"- Model: `{st.provider}/{st.model}`",
+        f"- CWD: `{st.cwd}`",
+        f"- Messages: `{len(st.data.get('messages') or [])}`",
+        "",
+    ]
+    pins = st.data.get("pins") or []
+    if pins:
+        lines.append("## Pinned Memory")
+        for i, p in enumerate(pins, start=1):
+            lines.append(f"{i}. {p}")
+        lines.append("")
+    plan = st.data.get("plan") or []
+    if plan:
+        lines.append("## Active Plan")
+        lines.append(format_todo_plan(plan))
+        lines.append("")
+    lines.append("## Transcript")
+    for m in st.data.get("messages") or []:
+        role = str(m.get("role") or "?").upper()
+        ts = str(m.get("ts") or "")
+        body = str(m.get("content") or "").strip()
+        lines.append(f"### {role} ({ts})")
+        lines.append(body)
+        acts = m.get("actions") or []
+        if acts:
+            lines.append("")
+            lines.append("Actions: " + ", ".join(str(a) for a in acts[:20]))
+        lines.append("")
+    _write_secure(out_path, "\n".join(lines))
+    return out_path
 
 def tool_list_dir(cwd, args):
     path = resolve_path(cwd, args.get("path", "."))
@@ -2251,8 +2649,16 @@ def run_turn(st, prompt, attachments=None, inspect_mode=False, inspect_root="", 
         sys_content += INSPECT_SYSTEM_ADDON
     if proj_ctx:
         sys_content += "\n\n" + proj_ctx
+    pins = [str(p).strip() for p in (st.data.get("pins") or []) if str(p).strip()]
+    if pins:
+        sys_content += "\n\nPinned user memory (always honor these rules/facts):\n" + "\n".join(f"- {p}" for p in pins)
+    plan_items = st.data.get("plan") or []
+    if plan_items:
+        sys_content += "\n\nActive session task plan:\n" + format_todo_plan(plan_items)
     if summary:
         sys_content += "\n\nEarlier session memory summary:\n" + summary
+    if user_prompt:
+        st.data["last_prompt"] = user_prompt
 
     active_msgs = [{"role": "system", "content": sys_content}]
     active_msgs.extend(build_context_messages(prior_msgs))
@@ -2758,6 +3164,88 @@ def run_turn(st, prompt, attachments=None, inspect_mode=False, inspect_root="", 
                 executed_digest.append(f"UNDO ({'ok' if ok else 'miss'})")
                 active_msgs.append({"role": "tool", "tool_call_id": tc_id, "content": msg_u})
 
+            elif fn_name == "todo_plan":
+                act_p = str(args.get("action") or "show").strip().lower()
+                print(dim(f"┌─ [{step_lbl}] ") + cyan("PLAN") + dim(f" ({act_p})"))
+                ok, msg_p = tool_todo_plan(st, args)
+                if ok:
+                    for pln in msg_p.splitlines():
+                        print(white(f"│  {pln}"))
+                    print(green("└─ ✓ plan updated" if act_p in ("set", "update", "clear") else "└─ ✓ plan shown"))
+                else:
+                    print(red(f"└─ ✗ {msg_p}"))
+                real_exec_counts["other"] += 1
+                executed_digest.append(f"PLAN `{act_p}`")
+                active_msgs.append({"role": "tool", "tool_call_id": tc_id, "content": msg_p})
+
+            elif fn_name == "git_ops":
+                act_g = str(args.get("action") or "status").strip().lower()
+                print(dim(f"┌─ [{step_lbl}] ") + cyan("GIT") + dim(f" {act_g}"))
+                ok, res_g, meta_g = tool_git_ops(st, st.cwd, args, st.tmp_dir, st.session)
+                print((green("└─ ✓ ") + dim(meta_g)) if ok else (red("└─ ✗ ") + red(res_g)))
+                real_exec_counts["other"] += 1
+                executed_digest.append(f"GIT `{act_g}`")
+                active_msgs.append({"role": "tool", "tool_call_id": tc_id, "content": res_g})
+
+            elif fn_name == "verify_project":
+                target_v = str(args.get("path") or ".").strip()
+                print(dim(f"┌─ [{step_lbl}] ") + cyan("VERIFY") + dim(f" {target_v}"))
+                ok, res_v, meta_v = tool_verify_project(st.cwd, args)
+                print((green("└─ ✓ ") + dim(meta_v)) if ok else (red_bold("└─ ✗ ") + red(meta_v)))
+                if not ok:
+                    for vln in res_v.splitlines()[1:6]:
+                        print(red(f"│  {vln}"))
+                real_exec_counts["other"] += 1
+                executed_digest.append(f"VERIFY `{target_v}` ({'pass' if ok else 'fail'})")
+                last_tool_note = f"verify {target_v} ({'pass' if ok else 'fail'})"
+                active_msgs.append({"role": "tool", "tool_call_id": tc_id, "content": res_v})
+
+            elif fn_name == "multi_edit":
+                target = str(args.get("path") or "")
+                print(dim(f"┌─ [{step_lbl}] ") + green_bold("MULTI_EDIT") + dim(f" {target}"))
+                if st.no_exec:
+                    print(dim("└─ [plan-only] skipped (--no-exec)"))
+                    active_msgs.append({"role": "tool", "tool_call_id": tc_id, "content": f"PLAN_ONLY: skipped MULTI_EDIT {target}"})
+                    continue
+                if not st.auto_yes:
+                    ans = prompt_interactive(green(f"│  Apply MULTI_EDIT to {target}? [Y/n/q]: "))
+                    if ans is None:
+                        print(dim("└─ Non-interactive shell requires --yes-all to modify files."))
+                        aborted = True
+                        active_msgs.append({"role": "tool", "tool_call_id": tc_id, "content": "SKIPPED: requires --yes-all."})
+                        break
+                    ans_norm = ans.strip().lower()
+                    if ans_norm == "q":
+                        aborted = True
+                        active_msgs.append({"role": "tool", "tool_call_id": tc_id, "content": "User cancelled."})
+                        break
+                    if ans_norm == "n":
+                        print(dim("└─ Skipped by user."))
+                        active_msgs.append({"role": "tool", "tool_call_id": tc_id, "content": "User declined file modification."})
+                        continue
+                ok, res, diff_info = tool_multi_edit(st.cwd, args, st.tmp_dir, st.session)
+                if ok and diff_info:
+                    print_diff(diff_info[0], diff_info[1], diff_info[2])
+                    print(green(f"└─ ✓ {res}"))
+                else:
+                    print(red(f"└─ ✗ {res}"))
+                real_exec_counts["file"] += 1
+                executed_digest.append(f"MULTI_EDIT `{target}`")
+                abs_t = resolve_path(st.cwd, target)
+                if ok:
+                    _ok_v, _err_v = _auto_verify_file(abs_t)
+                    if _ok_v:
+                        pending_syntax_errors.pop(abs_t, None)
+                        if os.path.splitext(abs_t)[1].lower() in AUTO_VERIFY_EXTS:
+                            print(dim(f"  ✓ Syntax verified: {abs_t}"), flush=True)
+                            res += "\nAUTO_SYNTAX_CHECK=OK"
+                    else:
+                        pending_syntax_errors[abs_t] = _err_v
+                        print(red_bold(f"  ✗ AUTO-VERIFY FAILED: {_err_v}"), flush=True)
+                        res += f"\nAUTO_SYNTAX_CHECK=FAIL: {_err_v}\nFIX REQUIRED: Fix this syntax error in <think> before claiming done!"
+                last_tool_note = f"multi_edit {target} ({'ok' if ok else 'err'})"
+                active_msgs.append({"role": "tool", "tool_call_id": tc_id, "content": res})
+
             elif fn_name in ("write_file", "edit_file"):
                 target = str(args.get("path") or "")
                 label = "WRITE" if fn_name == "write_file" else "EDIT"
@@ -2864,10 +3352,16 @@ def run_repl(st, initial_attachments=None):
     queued_attachments = list(initial_attachments or [])
     if queued_attachments:
         print(cyan(f"  📎 Queued for next message: ") + white(", ".join(queued_attachments)))
-    print(dim("  Interactive OpenCode REPL ready. Commands: /help /status /inspect /reports /think /attach /detach /model /provider /undo /cd /clear /exit"))
+    print(dim("  Interactive OpenCode REPL ready. Commands: /help /plan /diff /pin /unpin /context /export /retry /status /inspect /reports /think /keys /undo /model /cd /clear /exit"))
+    allow_pipe_repl = (os.environ.get("TB_RA_REPL", "0") == "1" and not sys.stdin.isatty())
     while True:
         try:
-            line = prompt_interactive(cyan(f"\n[{st.session}] ") + white_bold("❯ "))
+            if allow_pipe_repl:
+                line = sys.stdin.readline()
+                if line == "":
+                    break
+            else:
+                line = prompt_interactive(cyan(f"\n[{st.session}] ") + white_bold("❯ "))
         except (EOFError, KeyboardInterrupt):
             print("")
             break
@@ -2882,6 +3376,13 @@ def run_repl(st, initial_attachments=None):
         if text == "/help":
             print(white("  /help                Show slash commands"))
             print(white("  /status              Show provider, model, cwd, memory & tokens"))
+            print(white("  /context             Show context budget, project guide, pins & plan"))
+            print(white("  /plan [clear]        Show or clear persistent task checklist"))
+            print(white("  /diff                Show git diff (or latest backup checkpoint info)"))
+            print(white("  /pin <note>          Pin rule/fact to survive context compaction"))
+            print(white("  /unpin [idx|all]     Remove one pinned note or clear all pins"))
+            print(white("  /export [path]       Export session transcript as Markdown (chmod 600)"))
+            print(white("  /retry               Re-run the last user prompt cleanly"))
             print(white("  /inspect [dir] [msg] Run tree + safe read + bug/leak audit (-i) with optional focus"))
             print(white("  /reports             List saved -i inspection reports"))
             print(white("  /think [on|off]      Toggle live Thinking -> Act -> Observe boxes"))
@@ -2889,10 +3390,119 @@ def run_repl(st, initial_attachments=None):
             print(white("  /detach              Clear queued attachments"))
             print(white("  /model <id>          Switch active Gemini model mid-session"))
             print(white("  /keys                List masked Gemini API key pool & cooldowns"))
-            print(white("  /undo                Revert last write_file/edit_file checkpoint"))
+            print(white("  /undo                Revert last write_file/edit_file/multi_edit checkpoint"))
             print(white("  /cd <dir>            Change working directory"))
             print(white("  /clear               Reset /tmp memory for this session"))
             print(white("  /exit                Exit REPL"))
+            continue
+        if text == "/plan" or text.startswith("/plan "):
+            arg_p = text[5:].strip().lower()
+            if arg_p == "clear":
+                st.data["plan"] = []
+                save_history(st.hist_path, st.data)
+                print(green("  ✓ Cleared active task plan."))
+            else:
+                print(white(format_todo_plan(st.data.get("plan") or [])))
+            continue
+        if text == "/diff":
+            ok_d, out_d, meta_d = tool_git_ops(st, st.cwd, {"action": "diff"}, st.tmp_dir, st.session)
+            if ok_d:
+                print(cyan(f"  [{meta_d}]"))
+                for dln in out_d.splitlines()[:120]:
+                    if dln.startswith("+") and not dln.startswith("+++"):
+                        print(green("  " + dln))
+                    elif dln.startswith("-") and not dln.startswith("---"):
+                        print(red("  " + dln))
+                    else:
+                        print(white("  " + dln))
+            else:
+                idx_p = backup_index_path(st.tmp_dir, st.session)
+                if os.path.isfile(idx_p):
+                    try:
+                        bks = json.load(open(idx_p, encoding="utf-8"))
+                        if isinstance(bks, list) and bks:
+                            last_bk = bks[-1]
+                            print(white(f"  No git diff ({out_d}). Latest backup: {last_bk.get('path')} @ {last_bk.get('ts')}"))
+                        else:
+                            print(dim(f"  No git diff ({out_d}) and backup stack is empty."))
+                    except Exception:
+                        print(dim(f"  No git diff ({out_d})."))
+                else:
+                    print(dim(f"  No git diff ({out_d}) and no saved backups."))
+            continue
+        if text == "/pin" or text.startswith("/pin "):
+            note = text[4:].strip()
+            pins = list(st.data.get("pins") or [])
+            if not note:
+                if not pins:
+                    print(dim("  (no pinned notes yet — use /pin <note>)"))
+                else:
+                    for i, pn in enumerate(pins, start=1):
+                        print(white(f"  {i}. {pn}"))
+            else:
+                pins.append(note[:300])
+                st.data["pins"] = pins[-20:]
+                save_history(st.hist_path, st.data)
+                print(green(f"  ✓ Pinned note #{len(st.data['pins'])}: {note[:100]}"))
+            continue
+        if text == "/unpin" or text.startswith("/unpin "):
+            arg_u = text[6:].strip().lower()
+            pins = list(st.data.get("pins") or [])
+            if arg_u == "all":
+                st.data["pins"] = []
+                save_history(st.hist_path, st.data)
+                print(green("  ✓ Cleared all pinned notes."))
+            elif arg_u.isdigit():
+                idx_u = int(arg_u)
+                if 1 <= idx_u <= len(pins):
+                    rem = pins.pop(idx_u - 1)
+                    st.data["pins"] = pins
+                    save_history(st.hist_path, st.data)
+                    print(green(f"  ✓ Removed pin #{idx_u}: {rem[:80]}"))
+                else:
+                    print(red(f"  ✗ Invalid pin index {idx_u} (1..{len(pins)})."))
+            else:
+                print(dim("  Usage: /unpin <index> | /unpin all"))
+            continue
+        if text == "/context":
+            proj_c = load_project_context(st.cwd)
+            msgs_c = st.data.get("messages") or []
+            pins_c = st.data.get("pins") or []
+            plan_c = st.data.get("plan") or []
+            cps_c = st.data.get("git_checkpoints") or []
+            sum_len = len(str(st.data.get("summary") or ""))
+            bk_cnt = 0
+            idx_p = backup_index_path(st.tmp_dir, st.session)
+            if os.path.isfile(idx_p):
+                try:
+                    raw_b = json.load(open(idx_p, encoding="utf-8"))
+                    bk_cnt = len(raw_b) if isinstance(raw_b, list) else 0
+                except Exception:
+                    bk_cnt = 0
+            print(cyan(f"  Session '{st.session}' context budget:"))
+            print(white(f"  messages={len(msgs_c)}/{MAX_HISTORY} | summary={sum_len} chars | tokens={st.total_tokens:,}"))
+            print(white(f"  pins={len(pins_c)} | plan_steps={len(plan_c)} | undo_backups={bk_cnt} | git_snaps={len(cps_c)}"))
+            print(white(f"  project_ctx={len(proj_c)} chars | keys={len(st.api_keys)} | model={st.model}"))
+            if pins_c:
+                print(dim("  Pinned: " + "; ".join(p[:50] for p in pins_c[:4])))
+            continue
+        if text == "/export" or text.startswith("/export "):
+            ep_raw = text[7:].strip().strip('"').strip("'")
+            try:
+                out_md = export_session_markdown(st, ep_raw)
+                print(green(f"  ✓ Exported session transcript -> {out_md} (chmod 600)"))
+            except Exception as e:
+                print(red(f"  ✗ Export failed: {e}"))
+            continue
+        if text == "/retry":
+            lp = str(st.data.get("last_prompt") or "").strip()
+            if not lp:
+                print(dim("  (no previous prompt to retry yet)"))
+                continue
+            print(cyan(f"  ↻ Retrying last prompt: {lp[:90]}"))
+            run_atts = list(queued_attachments)
+            queued_attachments.clear()
+            run_turn(st, lp, attachments=run_atts)
             continue
         if text == "/keys":
             st.print_key_pool()
@@ -2994,7 +3604,7 @@ def main():
     print_header(st.provider, st.model, st.cwd, uid, st.session, st.hist_path, st.auto_yes, st.auto_root, st.no_exec, len(st.api_keys), repl_mode, inspect_mode=st.inspect_mode, show_thinking=st.show_thinking)
 
     if repl_mode:
-        if not prompt and not attachments and not sys.stdin.isatty():
+        if not force_repl and not prompt and not attachments and not sys.stdin.isatty():
             # Allow piped one-shot or graceful hint in non-TTY
             print(white("Usage: tbrowser -r [-i] [-a \"<prompt>\"] [--attach <file>] [--inspect-root <dir>] [--yes-all] [--model <id>] [--session <name>] [--cwd <dir>] [--steps <n>] [--no-exec] [--new]"))
             sys.exit(1)

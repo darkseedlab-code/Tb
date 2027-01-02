@@ -1957,5 +1957,167 @@ sys.exit(p.returncode or 0)
             dir.deleteRecursively()
         }
     }
+
+    @Test
+    fun testAdvancedAgentToolsMemoryAndRepl() {
+        val dir = Files.createTempDirectory("tbrowser_adv_agent_test").toFile()
+        val workspace = File(dir, "repo").apply { mkdirs() }
+        val tmpDir = File(dir, "tmp").apply { mkdirs() }
+        val exportFile = File(dir, "exported_session.md")
+
+        val sampleFile = File(workspace, "app.py").apply {
+            writeText("ALPHA = 1\nBETA = 2\nGAMMA = 3\n")
+        }
+        val brokenPy = File(workspace, "broken.py").apply {
+            writeText("def oops(\n    return 1\n")
+        }
+
+        // Initialize a real git repo for git_ops testing
+        fun runGit(vararg args: String) {
+            val p = ProcessBuilder("git", *args).directory(workspace).redirectErrorStream(true).start()
+            p.inputStream.bufferedReader().readText()
+            p.waitFor()
+        }
+        runGit("init")
+        runGit("config", "user.email", "test@example.com")
+        runGit("config", "user.name", "Test User")
+        runGit("add", ".")
+        runGit("commit", "-m", "initial")
+        // Modify app.py so git diff has real changes after we test too
+        val originalApp = sampleFile.readText()
+
+        val capturedToolResults = CopyOnWriteArrayList<String>()
+        val capturedSystemPrompts = CopyOnWriteArrayList<String>()
+        val stepCounter = AtomicInteger(0)
+
+        val llmServer = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        val llmPort = llmServer.address.port
+        llmServer.createContext("/v1beta/openai/chat/completions") { ex ->
+            val reqBody = ex.requestBody.bufferedReader(StandardCharsets.UTF_8).readText()
+            capturedToolResults.add(reqBody)
+            if (reqBody.contains("Pinned user memory") || reqBody.contains("Active session task plan")) {
+                capturedSystemPrompts.add(reqBody)
+            }
+            val n = stepCounter.incrementAndGet()
+            val respJson = when (n) {
+                // Turn 1 Step 1: atomic multi_edit REJECT (hunk #2 missing)
+                1 -> """{"choices":[{"message":{"role":"assistant","content":"","tool_calls":[{"id":"c1","type":"function","function":{"name":"multi_edit","arguments":"{\"path\":\"app.py\",\"edits\":[{\"old_text\":\"ALPHA = 1\",\"new_text\":\"ALPHA = 10\"},{\"old_text\":\"NO_SUCH_LINE\",\"new_text\":\"X\"}]}"}}]}}],"usage":{"total_tokens":50}}"""
+                // Turn 1 Step 2: atomic multi_edit SUCCESS (both hunks match)
+                2 -> """{"choices":[{"message":{"role":"assistant","content":"","tool_calls":[{"id":"c2","type":"function","function":{"name":"multi_edit","arguments":"{\"path\":\"app.py\",\"edits\":[{\"old_text\":\"ALPHA = 1\",\"new_text\":\"ALPHA = 10\"},{\"old_text\":\"GAMMA = 3\",\"new_text\":\"GAMMA = 30\"}]}"}}]}}],"usage":{"total_tokens":60}}"""
+                // Turn 1 Step 3: todo_plan set
+                3 -> """{"choices":[{"message":{"role":"assistant","content":"","tool_calls":[{"id":"c3","type":"function","function":{"name":"todo_plan","arguments":"{\"action\":\"set\",\"steps\":[{\"title\":\"Patch app.py\",\"status\":\"done\"},{\"title\":\"Verify syntax\",\"status\":\"in_progress\"},{\"title\":\"Wrap up\",\"status\":\"pending\"}]}"}}]}}],"usage":{"total_tokens":40}}"""
+                // Turn 1 Step 4: verify_project catches broken.py syntax error
+                4 -> """{"choices":[{"message":{"role":"assistant","content":"","tool_calls":[{"id":"c4","type":"function","function":{"name":"verify_project","arguments":"{\"path\":\".\"}"}}]}}],"usage":{"total_tokens":40}}"""
+                // Turn 1 Step 5: git_ops status + blocked reset + checkpoint
+                5 -> """{"choices":[{"message":{"role":"assistant","content":"","tool_calls":[
+                    {"id":"c5a","type":"function","function":{"name":"git_ops","arguments":"{\"action\":\"status\"}"}},
+                    {"id":"c5b","type":"function","function":{"name":"git_ops","arguments":"{\"action\":\"reset\"}"}},
+                    {"id":"c5c","type":"function","function":{"name":"git_ops","arguments":"{\"action\":\"checkpoint\"}"}},
+                    {"id":"c5d","type":"function","function":{"name":"git_ops","arguments":"{\"action\":\"diff\",\"path\":\"-rf\"}"}}
+                ]}}],"usage":{"total_tokens":55}}"""
+                // Turn 1 Step 6: write fixed broken.py & re-verify
+                6 -> """{"choices":[{"message":{"role":"assistant","content":"","tool_calls":[{"id":"c6","type":"function","function":{"name":"write_file","arguments":"{\"path\":\"broken.py\",\"content\":\"def ok():\\n    return 1\\n\"}"}}]}}],"usage":{"total_tokens":35}}"""
+                7 -> """{"choices":[{"message":{"role":"assistant","content":"","tool_calls":[{"id":"c7","type":"function","function":{"name":"verify_project","arguments":"{\"path\":\".\"}"}}]}}],"usage":{"total_tokens":35}}"""
+                8 -> """{"choices":[{"message":{"role":"assistant","content":"All advanced checks completed and verified."}}],"usage":{"total_tokens":25}}"""
+                // Turn 2 (via REPL after /pin)
+                else -> """{"choices":[{"message":{"role":"assistant","content":"Acknowledged pinned memory and active plan."}}],"usage":{"total_tokens":20}}"""
+            }
+            val bytes = respJson.toByteArray(StandardCharsets.UTF_8)
+            ex.responseHeaders.add("Content-Type", "application/json")
+            ex.sendResponseHeaders(200, bytes.size.toLong())
+            ex.responseBody.use { it.write(bytes) }
+        }
+        llmServer.start()
+
+        try {
+            val scriptFile = writeScript(dir)
+            val env = mapOf(
+                "GEMINI_API_KEY" to "AIzaSyAdvTestKey123456",
+                "GEMINI_API_BASE" to "http://127.0.0.1:$llmPort/v1beta/openai",
+                "GEMINI_MODEL" to "gemini-4-hydrogen",
+                "TBROWSER_AGENT_TMP" to tmpDir.absolutePath,
+                "TBROWSER_AGENT_CONF" to File(dir, "missing.env").absolutePath,
+            )
+
+            // Run Turn 1 testing all 4 new tools end-to-end
+            val p1 = ProcessBuilder(
+                "bash", scriptFile.absolutePath,
+                "-r", "-a", "upgrade and verify repo", "--yes-all", "--no-think",
+                "--cwd", workspace.absolutePath, "--session", "adv_e2e",
+            ).redirectErrorStream(true).apply { environment().putAll(env) }.start()
+            val out1 = p1.inputStream.bufferedReader(StandardCharsets.UTF_8).readText()
+            assertEquals("Turn 1 failed:\n$out1", 0, p1.waitFor())
+            assertTrue("Expected 14 OpenCode tools header:\n$out1", out1.contains("14 OpenCode tools"))
+            assertTrue("Expected atomic reject output:\n$out1", out1.contains("Atomic reject: edit #2"))
+            assertTrue("Expected atomic apply output:\n$out1", out1.contains("Applied 2 atomic edits"))
+            assertTrue("Expected plan progress bar:\n$out1", out1.contains("Plan progress:") && out1.contains("1/3 done"))
+            assertTrue("Expected verify_project catching broken.py:\n$out1", out1.contains("broken.py"))
+            assertTrue("Expected git_ops blocking unsupported reset:\n$out1", out1.contains("Blocked/unsupported git_ops action 'reset'"))
+            assertTrue("Expected git_ops blocking flag injection:\n$out1", out1.contains("flag injection blocked"))
+            assertTrue("Expected git snapshot commit:\n$out1", out1.contains("snap "))
+            assertTrue("Expected final verify PASS (2 ok, 0 err):\n$out1", out1.contains("2 ok, 0 err"))
+            assertEquals("app.py should have both atomic edits applied", "ALPHA = 10\nBETA = 2\nGAMMA = 30\n", sampleFile.readText())
+            assertEquals("broken.py should be fixed", "def ok():\n    return 1\n", brokenPy.readText())
+            val joinedReqs = capturedToolResults.joinToString("\n")
+            assertTrue("Atomic reject must report NO changes applied", joinedReqs.contains("No changes applied"))
+            assertTrue("verify_project must return STATUS=FAIL then STATUS=PASS",
+                joinedReqs.contains("STATUS=FAIL") && joinedReqs.contains("STATUS=PASS"))
+            assertTrue("Checkpoint must leave working tree untouched", sampleFile.readText().contains("ALPHA = 10"))
+
+            // Run Turn 2 via interactive REPL: test /pin, /context, /plan, /diff, /export, /unpin, /retry, and prompt injection
+            val replCmds = listOf(
+                "/pin Always keep Python 3.10 compatibility",
+                "/context",
+                "/plan",
+                "/diff",
+                "/export ${exportFile.absolutePath}",
+                "confirm pins",
+                "/retry",
+                "/unpin 1",
+                "/plan clear",
+                "/exit",
+            ).joinToString("\n") + "\n"
+            val p2 = ProcessBuilder(
+                "bash", scriptFile.absolutePath,
+                "-r", "--repl", "--yes-all", "--no-think",
+                "--cwd", workspace.absolutePath, "--session", "adv_e2e",
+            ).redirectErrorStream(true).apply { environment().putAll(env) }.start()
+            p2.outputStream.use { it.write(replCmds.toByteArray(StandardCharsets.UTF_8)) }
+            val out2 = p2.inputStream.bufferedReader(StandardCharsets.UTF_8).readText()
+            assertEquals("REPL turn failed:\n$out2", 0, p2.waitFor())
+            assertTrue("Expected /pin confirmation:\n$out2", out2.contains("Pinned note #1"))
+            assertTrue("Expected /context showing pins=1 & plan_steps=3:\n$out2",
+                out2.contains("pins=1") && out2.contains("plan_steps=3") && out2.contains("git_snaps=1"))
+            assertTrue("Expected /plan displaying saved steps:\n$out2", out2.contains("Patch app.py"))
+            assertTrue("Expected /diff showing ALPHA = 10:\n$out2", out2.contains("ALPHA = 10"))
+            assertTrue("Expected /export success:\n$out2", out2.contains("Exported session transcript"))
+            assertTrue("Expected exported markdown file created", exportFile.exists())
+            val mdTxt = exportFile.readText()
+            assertTrue("Exported MD should contain Pinned Memory & Active Plan:\n$mdTxt",
+                mdTxt.contains("## Pinned Memory") && mdTxt.contains("## Active Plan") && mdTxt.contains("Always keep Python 3.10 compatibility"))
+            val permsMd = ProcessBuilder("stat", "-c", "%a", exportFile.absolutePath)
+                .start().inputStream.bufferedReader().readText().trim()
+            assertEquals("Exported transcript must be chmod 600", "600", permsMd)
+            assertTrue("Expected /retry re-running last prompt:\n$out2", out2.contains("Retrying last prompt: confirm pins"))
+            assertTrue("Expected /unpin removing note #1:\n$out2", out2.contains("Removed pin #1"))
+            assertTrue("Expected /plan clear confirmation:\n$out2", out2.contains("Cleared active task plan"))
+            assertTrue("Expected pinned memory & active plan injected into LLM system prompt",
+                capturedSystemPrompts.any { it.contains("Always keep Python 3.10 compatibility") && it.contains("Patch app.py") })
+
+            // Verify undo restores broken.py then app.py cleanly
+            val pUndo = ProcessBuilder(
+                "bash", scriptFile.absolutePath,
+                "-r", "--repl", "--cwd", workspace.absolutePath, "--session", "adv_e2e",
+            ).redirectErrorStream(true).apply { environment().putAll(env) }.start()
+            pUndo.outputStream.use { it.write("/undo\n/undo\n/exit\n".toByteArray(StandardCharsets.UTF_8)) }
+            val outUndo = pUndo.inputStream.bufferedReader(StandardCharsets.UTF_8).readText()
+            assertEquals("Undo REPL failed:\n$outUndo", 0, pUndo.waitFor())
+            assertEquals("Two undos should restore exact original app.py", originalApp, sampleFile.readText())
+        } finally {
+            llmServer.stop(0)
+            dir.deleteRecursively()
+        }
+    }
 }
+
 
